@@ -1,7 +1,7 @@
 """
-NIFTY 50 PEG Z-Score
+NIFTY PEG Z-Score (any NiftyIndices equity index)
 --------------------
-Pulls NIFTY 50 P/E, P/B, dividend yield and closing values from NiftyIndices
+Pulls index P/E, P/B, dividend yield and closing values from NiftyIndices
 (or from uploaded CSVs / a bundled data file), derives index EPS = Close / PE,
 computes a rolling 3-year and 5-year EPS CAGR, PEG = PE / growth (in % points)
 and charts the Z-score of PEG over the full history (P/E data starts 1999).
@@ -41,9 +41,28 @@ NI_HEADERS = {
     "Referer": NI_BASE + "/reports/historical-data",
     "X-Requested-With": "XMLHttpRequest",
 }
+NI_TRI = NI_BASE + "/BackPage/getTotalReturnIndexString"
+NI_SUBTYPES = NI_BASE + "/BackPage/gethistoricaltypeSubindexdata"
+NI_INDICES = NI_BASE + "/BackPage/gethistoricaltypeindexdata"
+NI_PE_GROUP = "P/E, P/B & Div.Yield values"
+FRED_GSEC = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=INDIRLTLT01STM"  # India 10Y govt bond yield, monthly (OECD)
+FALLBACK_INDICES = {
+    "Broad Market Indices": ["NIFTY 50", "NIFTY NEXT 50", "NIFTY 100", "NIFTY 200", "NIFTY 500", "NIFTY MIDCAP 50",
+                             "NIFTY MIDCAP 100", "NIFTY MIDCAP 150", "NIFTY SMALLCAP 50", "NIFTY SMALLCAP 100",
+                             "NIFTY SMALLCAP 250", "NIFTY MIDSMALLCAP 400", "NIFTY LARGEMIDCAP 250",
+                             "NIFTY MICROCAP 250", "NIFTY TOTAL MARKET"],
+    "Sectoral Indices": ["NIFTY AUTO", "NIFTY BANK", "NIFTY FINANCIAL SERVICES", "NIFTY FMCG", "NIFTY IT",
+                         "NIFTY MEDIA", "NIFTY METAL", "NIFTY PHARMA", "NIFTY PSU BANK", "NIFTY PRIVATE BANK",
+                         "NIFTY REALTY", "NIFTY HEALTHCARE INDEX", "NIFTY CONSUMER DURABLES", "NIFTY OIL & GAS"],
+    "Strategy Indices": ["NIFTY DIVIDEND OPPORTUNITIES 50", "NIFTY ALPHA 50", "NIFTY100 QUALITY 30",
+                         "NIFTY500 VALUE 50", "NIFTY50 VALUE 20", "NIFTY LOW VOLATILITY 50"],
+    "Thematic Indices": ["NIFTY INDIA MANUFACTURING", "NIFTY INDIA DEFENCE", "NIFTY INDIA CONSUMPTION",
+                         "NIFTY INFRASTRUCTURE", "NIFTY CPSE", "NIFTY MNC", "NIFTY PSE", "NIFTY ENERGY",
+                         "NIFTY COMMODITIES", "NIFTY SERVICES SECTOR"],
+}
 NI_MAPPING = "https://liveindexsa.niftyindices.com/assets/json/IndexMapping.json"
 FIRST_PE_YEAR = 1999
-CHUNK_YEARS = 5  # multi-year ranges are accepted; 5-year chunks keep each response small  # NiftyIndices P/E history for NIFTY 50 begins Jan 1999
+CHUNK_YEARS = 5  # multi-year ranges are accepted; 5-year chunks keep each response small
 
 ZONES = [  # (lower, upper, label, colour)
     (-np.inf, -2.0, "Deep value", "#1b7f3b"),
@@ -83,14 +102,16 @@ def standardise(df: pd.DataFrame) -> pd.DataFrame:
             mapping[c] = "pb"
         elif n.startswith("divyield") or n in ("dy", "dividendyield"):
             mapping[c] = "dy"
+        elif n in ("totalreturnsindex", "totalreturnindex", "tri", "totalreturnsindexvalue"):
+            mapping[c] = "tri"
     out = df.rename(columns=mapping)
-    keep = [c for c in ["date", "close", "pe", "pb", "dy"] if c in out.columns]
+    keep = [c for c in ["date", "close", "pe", "pb", "dy", "tri"] if c in out.columns]
     out = out[keep].copy()
     if "date" not in out.columns:
         raise ValueError("No date column found.")
     out["date"] = pd.to_datetime(out["date"].astype(str).str.replace(r"^[A-Za-z]{3},\s*", "", regex=True),
                                  errors="coerce", dayfirst=True)
-    for c in ["close", "pe", "pb", "dy"]:
+    for c in ["close", "pe", "pb", "dy", "tri"]:
         if c in out.columns:
             out[c] = pd.to_numeric(out[c].astype(str).str.replace(",", "").str.strip(), errors="coerce")
     out = out.dropna(subset=["date"]).drop_duplicates("date").sort_values("date")
@@ -150,12 +171,13 @@ def fetch_niftyindices(index_name: str, start_year: int):
     """Fetch P/E-P/B-DY and closing values from NiftyIndices in multi-year chunks."""
     s = _ni_session()
     tname = _trading_name(s, index_name)
-    pe_parts, px_parts, errors = [], [], []
+    pe_parts, px_parts, tri_parts, errors = [], [], [], []
     today = date.today()
     for y0 in range(start_year, today.year + 1, CHUNK_YEARS):
         a = date(y0, 1, 1)
         b = min(date(y0 + CHUNK_YEARS - 1, 12, 31), today)
-        for url, bucket, lab in ((NI_PEPB, pe_parts, "P/E"), (NI_PRICE, px_parts, "Close")):
+        for url, bucket, lab in ((NI_PEPB, pe_parts, "P/E"), (NI_PRICE, px_parts, "Close"),
+                                 (NI_TRI, tri_parts, "TRI")):
             for attempt in range(2):
                 try:
                     d = _ni_post(s, url, tname, a, b)
@@ -164,23 +186,76 @@ def fetch_niftyindices(index_name: str, start_year: int):
                     break
                 except PermissionError as e:  # blocked: no point trying further chunks
                     errors.append(f"{a:%Y}-{b:%Y} {lab}: {e}")
-                    pe = pd.concat(pe_parts) if pe_parts else pd.DataFrame()
-                    px = pd.concat(px_parts) if px_parts else pd.DataFrame()
-                    return merge_frames([pe, px]), errors
+                    return merge_frames([pd.concat(x) if x else pd.DataFrame()
+                                         for x in (pe_parts, px_parts, tri_parts)]), errors
                 except Exception as e:
                     if attempt == 1:
                         errors.append(f"{a:%Y}-{b:%Y} {lab}: {e}")
                     time.sleep(1.5)
             time.sleep(0.3)
-    pe = pd.concat(pe_parts) if pe_parts else pd.DataFrame()
-    px = pd.concat(px_parts) if px_parts else pd.DataFrame()
-    return merge_frames([pe, px]), errors
+    return merge_frames([pd.concat(x) if x else pd.DataFrame() for x in (pe_parts, px_parts, tri_parts)]), errors
 
 
-def load_bundled():
-    if os.path.exists(BUNDLED_CSV):
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def fetch_index_catalog():
+    """All equity indices that have P/E-P/B-DY history, grouped by category, from NiftyIndices.
+    Falls back to a built-in list if the site can't be reached."""
+    s = _ni_session()
+    cat = {}
+    try:
+        r = s.post(NI_SUBTYPES, json={"cinfo": {"indextype": "Equity", "indexgroup": NI_PE_GROUP}}, timeout=25,
+                   headers={"Content-Type": "application/json; charset=UTF-8"})
+        js = json.loads(r.content.decode("utf-8-sig").strip())
+        subs = js.get("d", js) if isinstance(js, dict) else js
+        subs = json.loads(subs) if isinstance(subs, str) else subs
+        for sub in [x.get("indextype") for x in subs if isinstance(x, dict) and x.get("indextype")]:
+            r2 = s.post(NI_INDICES, data={"cinfo[indextype]": sub, "cinfo[indexgroup]": NI_PE_GROUP}, timeout=25,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"})
+            js2 = json.loads(r2.content.decode("utf-8-sig").strip())
+            lst = js2.get("d", js2) if isinstance(js2, dict) else js2
+            lst = json.loads(lst) if isinstance(lst, str) else lst
+            names = sorted({str(x["indextype"]).strip() for x in lst if isinstance(x, dict) and x.get("indextype")})
+            if names:
+                cat[sub] = names
+            time.sleep(0.2)
+    except Exception:
+        cat = {}
+    if not cat:
+        return FALLBACK_INDICES, False
+    return cat, True
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def fetch_gsec():
+    """India 10-year government bond yield, monthly (FRED / OECD series INDIRLTLT01STM)."""
+    try:
+        r = requests.get(FRED_GSEC, timeout=25, headers={"User-Agent": NI_HEADERS["User-Agent"]})
+        r.raise_for_status()
+        g = pd.read_csv(io.StringIO(r.text))
+        g.columns = ["date", "gsec"]
+        g["date"] = pd.to_datetime(g["date"], errors="coerce") + pd.offsets.MonthEnd(0)
+        g["gsec"] = pd.to_numeric(g["gsec"], errors="coerce")
+        return g.dropna()
+    except Exception:
+        return pd.DataFrame(columns=["date", "gsec"])
+
+
+def slug(name: str) -> str:
+    return "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_")
+
+
+def bundled_path(index_name: str) -> str:
+    p = os.path.join(APP_DIR, "data", f"{slug(index_name)}.csv")
+    if not os.path.exists(p) and index_name.strip().upper() == "NIFTY 50" and os.path.exists(BUNDLED_CSV):
+        return BUNDLED_CSV  # legacy file name
+    return p
+
+
+def load_bundled(index_name: str):
+    p = bundled_path(index_name)
+    if os.path.exists(p):
         try:
-            return standardise(pd.read_csv(BUNDLED_CSV))
+            return standardise(pd.read_csv(p))
         except Exception:
             return pd.DataFrame()
     return pd.DataFrame()
@@ -216,7 +291,24 @@ def zscore(x: pd.Series, mode: str, window_years: int, bpy: int = 250) -> tuple:
     return (x - mu) / sd, mu, sd
 
 
-def build(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+# Ratio registry: column, label, sign (+1: high = expensive, -1: high = cheap, so its Z is flipped
+# in the aligned view and in the back-test, keeping "negative = cheap" for every ratio).
+RATIOS = [
+    ("peg", "PEG (P/E ÷ EPS growth)", 1),
+    ("pe", "P/E", 1),
+    ("pb", "P/B", 1),
+    ("pbg", "P/B-to-growth (P/B ÷ book growth)", 1),
+    ("dy", "Dividend yield %", -1),
+    ("ey", "Earnings yield % (1/PE)", -1),
+    ("gap", "Bond-equity gap (EY − 10Y G-Sec)", -1),
+    ("roe", "ROE % (P/B ÷ P/E)", 0),       # information only, no cheap/expensive direction
+    ("payout", "Payout % (DY × P/E)", 0),
+]
+RATIO_LABEL = {k: v for k, v, _ in RATIOS}
+RATIO_SIGN = {k: sg for k, _, sg in RATIOS}
+
+
+def build(df: pd.DataFrame, cfg: dict, gsec: pd.DataFrame = None) -> pd.DataFrame:
     d = df.dropna(subset=["close", "pe"]).copy()
     d = d[(d["pe"] > 0) & (d["close"] > 0)].set_index("date").sort_index()
     if cfg["freq"] == "Weekly":
@@ -235,19 +327,56 @@ def build(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     if cfg["cap"]:
         d["peg"] = d["peg"].clip(upper=cfg["cap"])
     bpy = {"Daily": 250, "Weekly": 52, "Monthly": 12}[cfg["freq"]]
+    sm = f"{max(cfg['smooth'], 1)}D"
+
+    # ---- other ratios
+    for c in ("pb", "dy", "tri"):
+        if c not in d.columns:
+            d[c] = np.nan
+    d.loc[d["pb"] <= 0, "pb"] = np.nan
+    d["ey"] = 100.0 / d["pe"]
+    d["roe"] = d["pb"] / d["pe"] * 100.0
+    d["payout"] = d["dy"] * d["pe"]
+    d["bvps"] = d["close"] / d["pb"]
+    d["dps"] = d["close"] * d["dy"] / 100.0
+    d["bv_cagr"] = eps_cagr(d["bvps"].rolling(sm, min_periods=1).median(), n) * 100.0
+    d["dps_cagr"] = eps_cagr(d["dps"].rolling(sm, min_periods=1).median(), n) * 100.0
+    gb = d["bv_cagr"].where(d["bv_cagr"] >= cfg["min_growth"])
+    d["pbg"] = d["pb"] / gb
+    if cfg["cap"]:
+        d["pbg"] = d["pbg"].clip(upper=cfg["cap"] / 2)   # P/B levels are ~1/6 of P/E, so a tighter cap
+    d["gsec"] = np.nan
+    if gsec is not None and not gsec.empty:
+        g = pd.merge_asof(pd.DataFrame({"date": d.index.values}), gsec.sort_values("date"), on="date",
+                          direction="backward", tolerance=pd.Timedelta(days=62))
+        d["gsec"] = g["gsec"].to_numpy()
+        if cfg.get("gsec_now"):
+            d.loc[d.index >= d.index.max() - pd.Timedelta(days=45), "gsec"] = cfg["gsec_now"]
+    elif cfg.get("gsec_now"):
+        d.loc[d.index >= d.index.max() - pd.Timedelta(days=45), "gsec"] = cfg["gsec_now"]
+    d["gap"] = d["ey"] - d["gsec"]
+
+    # ---- Z-scores
     z, mu, sd = zscore(d["peg"].interpolate(limit=5, limit_area="inside") if cfg["fill"] else d["peg"],
                        cfg["zmode"], cfg["zwin"], bpy)
     d["peg_z"], d["peg_mu"], d["peg_sd"] = z, mu, sd
-    pz, _, _ = zscore(d["pe"], cfg["zmode"], cfg["zwin"], bpy)
-    d["pe_z"] = pz
-    # forward returns for the back-test table
+    for k in ("pe", "pb", "pbg", "dy", "ey", "gap", "roe", "payout"):
+        src = d[k].interpolate(limit=5, limit_area="inside") if (cfg["fill"] and k == "pbg") else d[k]
+        d[f"{k}_z"], d[f"{k}_mu"], d[f"{k}_sd"] = zscore(src, cfg["zmode"], cfg["zwin"], bpy)
+    for k, _, sg in RATIOS:  # aligned Z: negative = cheap for every ratio
+        d[f"{k}_za"] = d[f"{k}_z"] * (sg if sg else 1)
+
+    # ---- forward returns for the back-tests (price or total-return basis)
+    use_tri = cfg.get("ret_basis", "").startswith("Total") and d["tri"].notna().sum() > bpy
+    base = d["tri"] if use_tri else d["close"]
+    d.attrs["ret_basis"] = "Total return (TRI)" if use_tri else "Price"
     for yrs in (1, 3, 5):
         fwd = pd.DataFrame({"date": d.index + pd.DateOffset(years=yrs)})
-        look = pd.merge_asof(fwd, d["close"].rename("fwd").reset_index(), on="date",
+        look = pd.merge_asof(fwd, base.rename("fwd").reset_index().dropna(), on="date",
                              direction="backward", tolerance=pd.Timedelta(days=10))
         val = look["fwd"].to_numpy(dtype=float, copy=True)
         val[(d.index + pd.DateOffset(years=yrs)) > d.index.max()] = np.nan
-        d[f"fwd{yrs}y"] = ((val / d["close"].to_numpy()) ** (1 / yrs) - 1) * 100
+        d[f"fwd{yrs}y"] = ((val / base.to_numpy(dtype=float)) ** (1 / yrs) - 1) * 100
     return d
 
 
@@ -296,10 +425,10 @@ def drawdown_episodes(d: pd.DataFrame, thresh_pct: float) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def entry_backtest(d: pd.DataFrame, thr: float, cool_m: int):
+def entry_backtest(d: pd.DataFrame, thr: float, cool_m: int, zcol: str = "peg_z"):
     """Entries when PEG Z closes below thr. A fresh signal is the first close below thr at least
     cool_m months after the previous signal (a long cheap spell re-signals every cool_m months). Returns signals and a stats table."""
-    z = d["peg_z"]
+    z = d[zcol]
     below = z < thr
     sig_dates, last_sig = [], None
     for dt in d.index[below.fillna(False).to_numpy()]:
@@ -307,8 +436,9 @@ def entry_backtest(d: pd.DataFrame, thr: float, cool_m: int):
             sig_dates.append(dt)
             last_sig = dt
     sig = d.loc[sig_dates, ["close", "peg", "peg_z", "fwd1y", "fwd3y", "fwd5y"]].copy()
+    sig["signal_z"] = d.loc[sig_dates, zcol]
     every = d.loc[below.fillna(False)]
-    allb = d.dropna(subset=["peg_z"])
+    allb = d.dropna(subset=[zcol])
     rows = []
     for h in (1, 3, 5):
         col = f"fwd{h}y"
@@ -322,13 +452,32 @@ def entry_backtest(d: pd.DataFrame, thr: float, cool_m: int):
     return sig, pd.DataFrame(rows).round(1)
 
 
+def ratio_snapshot(d: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Latest value, baseline mean, Z, aligned Z (negative = cheap), percentile and zone for every ratio."""
+    rows = []
+    for k, lab, sg in RATIOS:
+        v = d[k].dropna()
+        if v.empty or f"{k}_z" not in d:
+            continue
+        zz = d[f"{k}_z"].dropna()
+        z_now = zz.iloc[-1] if not zz.empty else np.nan
+        za = z_now * (sg if sg else 1)
+        rows.append({"Ratio": lab, "Latest": round(v.iloc[-1], 2), "As of": f"{v.index[-1]:%d %b %Y}",
+                     "Baseline mean": round(d[f"{k}_mu"].dropna().iloc[-1], 2) if d[f"{k}_mu"].notna().any() else None,
+                     "Z": round(z_now, 2) if pd.notna(z_now) else None,
+                     "Aligned Z (− = cheap)": round(za, 2) if (sg and pd.notna(za)) else None,
+                     "Percentile": round(pct_rank_now(d[k], cfg["zmode"], cfg["zwin"]), 0),
+                     "Zone": zone_of(za)[0] if sg else "info only"})
+    return pd.DataFrame(rows)
+
+
 def summary_table(d: pd.DataFrame, cfg: dict, fwd: dict) -> pd.DataFrame:
     v = d.dropna(subset=["peg"])
     last = d.dropna(subset=["peg_z"]).iloc[-1]
     zl, _ = zone_of(last["peg_z"])
     rows = [
         ("As of", f"{last.name:%d %b %Y}"),
-        ("NIFTY close", f"{last['close']:,.0f}"),
+        ("Index close", f"{last['close']:,.0f}"),
         ("P/E  (Z)", f"{last['pe']:.2f}  ({last['pe_z']:+.2f})" if pd.notna(last["pe_z"]) else f"{last['pe']:.2f}"),
         ("Implied EPS (Close ÷ P/E)", f"{last['eps']:,.0f}"),
         (f"{cfg['years']}-year EPS CAGR", f"{last['cagr']:.1f}%"),
@@ -341,6 +490,19 @@ def summary_table(d: pd.DataFrame, cfg: dict, fwd: dict) -> pd.DataFrame:
         ("PEG high (date)", f"{v['peg'].max():.2f}  ({v['peg'].idxmax():%b %Y})"),
         ("History used", f"{d.index.min():%b %Y} – {d.index.max():%b %Y}"),
     ]
+    def _zrow(k, lab, fmt="{:.2f}"):
+        s_ = d[k].dropna()
+        if s_.empty:
+            return None
+        zz = d[f"{k}_z"].dropna()
+        return (lab, fmt.format(s_.iloc[-1]) + (f"  (Z {zz.iloc[-1]:+.2f})" if not zz.empty else ""))
+    for k, lab, fmt in (("pb", "P/B  (Z)", "{:.2f}"), ("dy", "Dividend yield  (Z)", "{:.2f}%"),
+                        ("ey", "Earnings yield  (Z)", "{:.2f}%"), ("roe", "ROE  (Z)", "{:.1f}%"),
+                        ("payout", "Payout  (Z)", "{:.0f}%"), ("gap", "Bond-equity gap  (Z)", "{:+.2f} pp"),
+                        ("pbg", "P/B-to-growth  (Z)", "{:.2f}")):
+        r_ = _zrow(k, lab, fmt)
+        if r_:
+            rows.append(r_)
     if fwd:
         rows += [("Forward EPS growth (your estimate)", f"{fwd['g']:.1f}%"),
                  ("Forward PEG  (Z vs history)", f"{fwd['peg']:.2f}  ({fwd['z']:+.2f} → {zone_of(fwd['z'])[0]})")]
@@ -370,7 +532,8 @@ def make_pdf(d, cfg, summ, episodes, zone_tbl, sig=None, bt=None) -> bytes:
     a1.semilogy(d.index, d["close"], color="#1f3b73", lw=1)
     for _, r in episodes.iterrows():
         a1.scatter([r["_t"]], [r["Trough"]], color="#d62828", marker="v", s=28, zorder=3)
-    a1.set_title("NIFTY 50 (log) · ▼ drawdown troughs")
+    IDX = cfg["index_name"]
+    a1.set_title(f"{IDX} (log) · ▼ drawdown troughs")
     for lo, hi, _, c in ZONES:
         a2.axhspan(max(lo, -4.5), min(hi, 4.5), color=c, alpha=0.12, lw=0)
     a2.plot(d.index, d["peg_z"].clip(-4.5, 4.5), color="#1f3b73", lw=1.1)
@@ -396,7 +559,8 @@ def make_pdf(d, cfg, summ, episodes, zone_tbl, sig=None, bt=None) -> bytes:
     small = ParagraphStyle("s", parent=ss["Normal"], fontSize=7.5, textColor=colors.HexColor("#555555"))
 
     def tbl(df, col_w=None, zone_col=None):
-        data = [list(df.columns)] + [[str(x) for x in r] for r in df.values.tolist()]
+        data = [list(df.columns)] + [["—" if (x is None or (isinstance(x, float) and np.isnan(x))) else str(x)
+                                      for x in r] for r in df.values.tolist()]
         t = Table(data, colWidths=col_w, repeatRows=1)
         st_ = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f3b73")),
                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -422,13 +586,17 @@ def make_pdf(d, cfg, summ, episodes, zone_tbl, sig=None, bt=None) -> bytes:
     zt = zone_tbl.reset_index().rename(columns={"zone": "Zone"})
     ep = episodes.drop(columns=["_p", "_t"]) if not episodes.empty else episodes
 
-    story = [Paragraph("NIFTY 50 — PEG Z-Score Report", h1),
+    story = [Paragraph(f"{IDX} — PEG Z-Score Report", h1),
              Paragraph(f"Generated {datetime.now():%d %b %Y %H:%M} · Data: NSE Indices Ltd (niftyindices.com)", small),
              Spacer(1, 6), banner, Spacer(1, 8),
              Paragraph("Summary", h2), tbl(summ, [70 * mm, 110 * mm]), Spacer(1, 6),
+             Paragraph("All ratios — aligned Z (negative = cheap)", h2),
+             tbl(ratio_snapshot(d, cfg)[["Ratio", "Latest", "Z", "Aligned Z (− = cheap)", "Percentile", "Zone"]],
+                 zone_col=5), Spacer(1, 6),
              Image(c1, width=180 * mm, height=111 * mm), PageBreak(),
              Image(c2, width=180 * mm, height=65 * mm),
-             Paragraph("Forward NIFTY returns by PEG zone", h2), tbl(zt, zone_col=0),
+             Paragraph(f"Forward {IDX} returns by PEG zone ({d.attrs.get('ret_basis', 'Price')})", h2),
+             tbl(zt, zone_col=0),
              Paragraph("Overlapping windows, price return only; descriptive, not a statistically independent test.", small)]
     if bt is not None and sig is not None and not sig.empty:
         fig, ax = plt.subplots(figsize=(10, 3.4))
@@ -443,26 +611,27 @@ def make_pdf(d, cfg, summ, episodes, zone_tbl, sig=None, bt=None) -> bytes:
                     ax.text(x_, v_, f"{v_:.1f}", ha="center", va="bottom", fontsize=7)
         ax.set_xticks(range(3), ["1Y", "3Y", "5Y"]); ax.axhline(0, color="#333", lw=0.8)
         ax.set_ylabel("Avg CAGR %"); ax.legend(fontsize=7)
-        ax.set_title(f"NIFTY return after entry when PEG Z < {cfg['thr']:g}")
+        ax.set_title(f"{IDX} return after entry when {RATIO_LABEL[cfg['sig_metric']]} Z < {cfg['thr']:g}")
         c3 = fig_png(fig)
-        story += [PageBreak(), Paragraph(f"Entry back-test: buy when PEG Z < {cfg['thr']:g}", h2),
+        story += [PageBreak(), Paragraph(f"Entry back-test: buy when {RATIO_LABEL[cfg['sig_metric']]} Z "
+                                         f"< {cfg['thr']:g} ({d.attrs.get('ret_basis', 'Price')} returns)", h2),
                   Image(c3, width=180 * mm, height=61 * mm),
                   tbl(bt[["Horizon", "Entries", "N", "Avg CAGR %", "Median CAGR %", "Avg total return %",
                           "% positive", "Worst CAGR %", "Best CAGR %"]]),
                   Spacer(1, 6)]
         sl = sig.reset_index().rename(columns={"index": "date"})
         sl = pd.DataFrame({"Signal date": [x.strftime("%d %b %Y") for x in sig.index],
-                           "NIFTY": sig["close"].round(0).astype(int), "PEG Z": sig["peg_z"].round(2),
+                           "Index": sig["close"].round(0).astype(int), "Signal Z": sig["signal_z"].round(2),
                            "1Y %": sig["fwd1y"].round(1), "3Y CAGR %": sig["fwd3y"].round(1),
                            "5Y CAGR %": sig["fwd5y"].round(1)}).fillna("—")
         story += [tbl(sl)]
     if not ep.empty:
-        story += [Paragraph(f"NIFTY drawdowns of {cfg['dd']:.0f}% or more", h2), tbl(ep)]
+        story += [Paragraph(f"{IDX} drawdowns of {cfg['dd']:.0f}% or more", h2), tbl(ep)]
     story += [Spacer(1, 8), Paragraph(
         "Method: implied EPS = Close ÷ P/E (rolling-median smoothed); PEG = P/E ÷ rolling "
         f"{cfg['years']}-year EPS CAGR in % points (undefined below {cfg['min_growth']}% growth"
         f"{'' if not cfg['cap'] else f', capped at {cfg['cap']}'}); Z = (PEG − mean) ÷ σ over the baseline. "
-        "NSE moved NIFTY P/E from standalone to consolidated earnings from 31-Mar-2021. "
+        "NSE moved index P/E from standalone to consolidated earnings from 31-Mar-2021. "
         "© Dr Shantanu Samanta · Educational tool, not investment advice.", small)]
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
@@ -487,7 +656,15 @@ def sidebar():
                            ["Bundled file + live top-up", "Live fetch (NiftyIndices)", "Upload CSV(s)"],
                            help="Live fetch can be blocked from cloud servers; upload the NiftyIndices "
                                 "'P/E, P/B & Div Yield' and 'Price' CSVs if so.")
-    index_name = st.sidebar.text_input("Index name (as on NiftyIndices)", "NIFTY 50")
+    catalog, live_cat = fetch_index_catalog()
+    groups = list(catalog.keys())
+    gdef = next((i for i, g_ in enumerate(groups) if "broad" in g_.lower()), 0)
+    group = st.sidebar.selectbox("Index category", groups, index=gdef,
+                                 help="Lists every equity index NiftyIndices publishes P/E, P/B and dividend "
+                                      "yield for" + ("" if live_cat else " (built-in list: the live list couldn't be loaded)"))
+    names = catalog[group]
+    ndef = names.index("NIFTY 50") if "NIFTY 50" in names else 0
+    index_name = st.sidebar.selectbox("Index", names, index=ndef)
     start_year = st.sidebar.number_input("Fetch from year", FIRST_PE_YEAR, date.today().year,
                                          FIRST_PE_YEAR, step=1)
     st.sidebar.markdown("---")
@@ -509,14 +686,24 @@ def sidebar():
     st.sidebar.markdown("---")
     st.sidebar.subheader("Charts & extras")
     bands = st.sidebar.radio("PEG bands", ["Percentile (10/25/50/75/90)", "Mean ± 1σ / 2σ"], index=0)
-    dd = st.sidebar.slider("Mark NIFTY drawdowns of at least (%)", 10, 50, 20, 5)
-    thr = st.sidebar.number_input("Entry back-test: buy when PEG Z is below", -3.0, 1.0, -1.0, 0.25)
+    dd = st.sidebar.slider("Mark index drawdowns of at least (%)", 10, 50, 20, 5)
+    thr = st.sidebar.number_input("Entry back-test: buy when signal Z is below", -3.0, 1.0, -1.0, 0.25)
     cool = st.sidebar.slider("Gap between fresh signals (months)", 1, 24, 6,
                              help="After a signal, ignore new ones for this long so one cheap spell isn't counted many times.")
+    ret_basis = st.sidebar.radio("Back-test return basis", ["Total return (TRI, dividends reinvested)", "Price only"],
+                                 help="TRI uses NiftyIndices' Total Returns Index; falls back to price if unavailable.")
+    sig_metric = st.sidebar.selectbox("Back-test signal", [k for k, _, sg in RATIOS if sg],
+                                      format_func=lambda k: RATIO_LABEL[k] + " Z", index=0,
+                                      help="Every ratio is aligned so that a negative Z means cheap "
+                                           "(yield-type ratios are flipped).")
+    gsec_now = st.sidebar.number_input("Latest 10Y G-Sec yield % (0 = use monthly data)", 0.0, 15.0, 0.0, 0.05,
+                                       help="Monthly history comes from FRED/OECD and lags by a month or two; "
+                                            "enter today's yield to update the latest bond-equity gap.")
     use_fwd = st.sidebar.checkbox("Add a forward EPS growth estimate", False,
                                   help="e.g. consensus NIFTY EPS growth for the next 1–2 years")
     fwd_g = st.sidebar.number_input("Forward EPS growth (% p.a.)", 1.0, 40.0, 12.0, 0.5, disabled=not use_fwd)
     return dict(src=src, index_name=index_name, start_year=int(start_year), years=years,
+                ret_basis=ret_basis, sig_metric=sig_metric, gsec_now=gsec_now or None,
                 min_growth=min_growth, cap=cap or None, smooth=smooth, freq=freq,
                 zmode=zmode, zwin=zwin, fill=fill, bands=bands, dd=dd, thr=thr, cool=cool,
                 fwd_g=fwd_g if use_fwd else None)
@@ -525,8 +712,9 @@ def sidebar():
 def get_data(cfg):
     errs = []
     if cfg["src"] == "Upload CSV(s)":
-        files = st.file_uploader("Upload NiftyIndices CSVs (P/E-P/B-Div Yield file and Price/Close file, "
-                                 "or one merged file with Date, Close, P/E)", type=["csv"],
+        files = st.file_uploader(f"Upload NiftyIndices CSVs for {cfg['index_name']} (P/E-P/B-Div Yield, "
+                                 "Historical Index Data and optionally Total Returns Index; or one merged "
+                                 "file with Date, Close, P/E)", type=["csv"],
                                  accept_multiple_files=True)
         if not files:
             st.info("Upload at least one CSV to continue. Columns needed: Date, Close and P/E "
@@ -546,13 +734,13 @@ def get_data(cfg):
         return df, errs
 
     # bundled + top-up
-    base = load_bundled()
+    base = load_bundled(cfg["index_name"])
     if base.empty:
         with st.spinner("No bundled data yet — fetching full history from NiftyIndices (about 30 s)…"):
             df, errs = fetch_niftyindices(cfg["index_name"], cfg["start_year"])
         if df is None or df.empty or not {"close", "pe"}.issubset(df.columns):
             st.error("NiftyIndices didn't return data to this server. Choose **Upload CSV(s)** in the sidebar and "
-                     "upload the NIFTY 50 'P/E, P/B & Div Yield' and 'Historical Index Data' CSVs "
+                     f"upload the {cfg['index_name']} 'P/E, P/B & Div Yield' and 'Historical Index Data' CSVs "
                      "from niftyindices.com/reports/historical-data.")
             if errs:
                 st.caption("Details: " + "; ".join(errs[:4]))
@@ -571,10 +759,12 @@ def get_data(cfg):
 
 
 def main():
-    st.title("📈 NIFTY 50 — PEG Z-Score")
-    st.caption("PEG = P/E ÷ (rolling EPS CAGR in % points), where index EPS = Close ÷ P/E. "
-               "Z-score shows how stretched today's PEG is versus its own history.")
     cfg = sidebar()
+    IDX = cfg["index_name"]
+    st.title(f"📈 {IDX} — PEG Z-Score")
+    st.caption("PEG = P/E ÷ (rolling EPS CAGR in % points), where index EPS = Close ÷ P/E. "
+               "Z-score shows how stretched today's PEG is versus its own history. "
+               "P/B, dividend yield, earnings yield, ROE and the bond-equity gap are in the Valuation ratios tab.")
     df, errs = get_data(cfg)
     if errs:
         with st.expander(f"⚠️ {len(errs)} fetch issue(s) — click for details"):
@@ -584,7 +774,8 @@ def main():
                  "download the CSVs from niftyindices.com/reports/historical-data and use 'Upload CSV(s)'.")
         st.stop()
 
-    d = build(df, cfg)
+    gsec = fetch_gsec()
+    d = build(df, cfg, gsec)
     if d["peg_z"].dropna().empty:
         st.error("Not enough history to compute the PEG Z-score with these settings.")
         st.stop()
@@ -614,7 +805,9 @@ def main():
                         "Observations": ("peg_z", "size")})
                 .reindex([z[2] for z in ZONES]).dropna(how="all").round(1))
     summ = summary_table(d, cfg, fwd)
-    sig, bt = entry_backtest(d, cfg["thr"], cfg["cool"])
+    sig, bt = entry_backtest(d, cfg["thr"], cfg["cool"], f"{cfg['sig_metric']}_za")
+    SIGL = RATIO_LABEL[cfg["sig_metric"]] + " Z"
+    RB = d.attrs.get("ret_basis", "Price")
 
     # ---- headline cards
     st.markdown(
@@ -623,7 +816,7 @@ def main():
         f"as of {last.name:%d %b %Y} &nbsp;·&nbsp; data till {d.index.max():%d %b %Y}</div>",
         unsafe_allow_html=True)
     c = st.columns(7 if fwd else 6)
-    c[0].metric("NIFTY close", f"{last_any['close']:,.0f}")
+    c[0].metric(f"{IDX} close", f"{last_any['close']:,.0f}")
     c[1].metric("P/E", f"{last_any['pe']:.2f}")
     c[2].metric("Index EPS", f"{last_any['eps']:,.0f}")
     c[3].metric(f"{cfg['years']}Y EPS CAGR", f"{last_any['cagr']:.1f}%" if pd.notna(last_any['cagr']) else "n/a")
@@ -633,21 +826,22 @@ def main():
         c[6].metric("Forward PEG (Z)", f"{fwd['peg']:.2f}", f"Z {fwd['z']:+.2f} · {zone_of(fwd['z'])[0]}",
                     delta_color="off", help=f"Today's P/E ÷ your {fwd['g']:.1f}% forward EPS growth")
 
-    tabs = st.tabs(["PEG Z-score", f"Entry back-test (Z < {cfg['thr']:g})", "PEG & bands", "EPS & growth",
-                    "P/E · P/B · DY", "Drawdowns", "Summary & zones", "Data & export"])
+    tabs = st.tabs(["PEG Z-score", f"Entry back-test ({cfg['sig_metric'].upper()} Z < {cfg['thr']:g})",
+                    "Valuation ratios", "PEG & bands", "EPS & growth", "P/E · P/B · DY", "Drawdowns",
+                    "Summary & zones", "Data & export"])
 
     # ---- Tab 1: Z-score with NIFTY
     with tabs[0]:
         fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.45, 0.55], vertical_spacing=0.04,
-                            subplot_titles=("NIFTY 50 (log), coloured by PEG zone", "PEG Z-score"))
+                            subplot_titles=(f"{IDX} (log), coloured by PEG zone", "PEG Z-score"))
         zz = d["peg_z"]
         colours = [zone_of(v)[1] for v in zz]
         fig.add_trace(go.Scatter(x=d.index, y=d["close"], mode="lines", line=dict(color="#bbb", width=1),
-                                 name="NIFTY", showlegend=False), 1, 1)
+                                 name=IDX, showlegend=False), 1, 1)
         fig.add_trace(go.Scatter(x=d.index, y=d["close"], mode="markers", marker=dict(color=colours, size=3),
                                  name="Zone", showlegend=False,
                                  customdata=np.c_[zz.round(2)],
-                                 hovertemplate="%{x|%d %b %Y}<br>NIFTY %{y:,.0f}<br>PEG Z %{customdata[0]}"), 1, 1)
+                                 hovertemplate="%{x|%d %b %Y}<br>Index %{y:,.0f}<br>PEG Z %{customdata[0]}"), 1, 1)
         fig.add_trace(go.Scatter(x=d.index, y=zz.clip(-4.5, 4.5), mode="lines", line=dict(color="#1f3b73", width=1.6),
                                  name="PEG Z"), 2, 1)
         if cfg["years"] and "pe_z" in d:
@@ -660,7 +854,7 @@ def main():
                                      textfont=dict(size=9, color="#d62828"),
                                      name=f"Drawdown ≥{cfg['dd']}% trough",
                                      customdata=episodes[["PEG Z at peak", "PEG Z at trough"]].values,
-                                     hovertemplate="Trough %{x|%d %b %Y}<br>NIFTY %{y:,.0f}<br>"
+                                     hovertemplate="Trough %{x|%d %b %Y}<br>Index %{y:,.0f}<br>"
                                                    "PEG Z at peak %{customdata[0]}<br>at trough %{customdata[1]}"), 1, 1)
             fig.add_trace(go.Scatter(x=episodes["_p"], y=episodes["Peak"], mode="markers",
                                      marker=dict(symbol="triangle-up", color="#1f3b73", size=9),
@@ -683,28 +877,29 @@ def main():
 
     # ---- Tab: entry back-test
     with tabs[1]:
-        st.markdown(f"**Rule:** buy NIFTY when PEG Z closes below **{cfg['thr']:g}**; a fresh signal needs "
-                    f"**{cfg['cool']} months** since the previous one. Returns are NIFTY price returns "
-                    "(dividends excluded), shown as CAGR and total return.")
+        st.markdown(f"**Rule:** buy {IDX} when **{SIGL}** closes below **{cfg['thr']:g}** (aligned so negative = "
+                    f"cheap); a fresh signal needs **{cfg['cool']} months** since the previous one. "
+                    f"Returns basis: **{RB}**, shown as CAGR and total return.")
         if sig.empty:
             st.info("No entries at this threshold — try a higher one (e.g. −0.5).")
         else:
             # chart A: NIFTY with entry markers
             fa = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.6, 0.4], vertical_spacing=0.05,
-                               subplot_titles=("NIFTY 50 (log) with entry signals", "PEG Z-score"))
-            fa.add_trace(go.Scatter(x=d.index, y=d["close"], line=dict(color="#1f3b73", width=1.1), name="NIFTY"), 1, 1)
+                               subplot_titles=(f"{IDX} (log) with entry signals", SIGL))
+            fa.add_trace(go.Scatter(x=d.index, y=d["close"], line=dict(color="#1f3b73", width=1.1), name=IDX), 1, 1)
             fa.add_trace(go.Scatter(x=sig.index, y=sig["close"], mode="markers",
                                     marker=dict(symbol="triangle-up", size=12, color="#1b7f3b",
                                                 line=dict(color="white", width=1)),
                                     name="Entry",
-                                    customdata=sig[["peg_z", "fwd1y", "fwd3y", "fwd5y"]].round(1).values,
-                                    hovertemplate="%{x|%d %b %Y} · NIFTY %{y:,.0f}<br>PEG Z %{customdata[0]}"
+                                    customdata=sig[["signal_z", "fwd1y", "fwd3y", "fwd5y"]].round(1).values,
+                                    hovertemplate="%{x|%d %b %Y} · Index %{y:,.0f}<br>Signal Z %{customdata[0]}"
                                                   "<br>1Y %{customdata[1]}% · 3Y CAGR %{customdata[2]}% · "
                                                   "5Y CAGR %{customdata[3]}%<extra></extra>"), 1, 1)
-            fa.add_trace(go.Scatter(x=d.index, y=d["peg_z"].clip(-4.5, 4.5), line=dict(color="#555", width=1),
-                                    name="PEG Z", showlegend=False), 2, 1)
+            zc_ = f"{cfg['sig_metric']}_za"
+            fa.add_trace(go.Scatter(x=d.index, y=d[zc_].clip(-4.5, 4.5), line=dict(color="#555", width=1),
+                                    name=SIGL, showlegend=False), 2, 1)
             fa.add_hline(y=cfg["thr"], line_color="#1b7f3b", line_dash="dash", row=2, col=1)
-            fa.add_trace(go.Scatter(x=sig.index, y=sig["peg_z"], mode="markers",
+            fa.add_trace(go.Scatter(x=sig.index, y=sig["signal_z"].clip(-4.5, 4.5), mode="markers",
                                     marker=dict(color="#1b7f3b", size=7), showlegend=False), 2, 1)
             fa.update_yaxes(type="log", row=1, col=1)
             fa.update_layout(height=620, hovermode="closest", legend=dict(orientation="h", y=1.06))
@@ -721,7 +916,7 @@ def main():
                                           zip(sub["Avg CAGR %"], sub["% positive"])],
                                     textposition="outside"))
             fb.update_layout(barmode="group", height=420, yaxis_title="Average CAGR %",
-                             title="Average annualised NIFTY return after entry — 1, 3 and 5 years")
+                             title=f"Average annualised {IDX} return after entry ({RB}) — 1, 3 and 5 years")
             st.plotly_chart(fb, width="stretch")
 
             # chart C: each signal's outcome
@@ -737,7 +932,8 @@ def main():
             st.subheader("Return statistics")
             st.dataframe(bt, width="stretch", hide_index=True)
             st.subheader("Signal list")
-            sl = sig.rename(columns={"close": "NIFTY", "peg": "PEG", "peg_z": "PEG Z", "fwd1y": "1Y return %",
+            sl = sig.rename(columns={"close": "Index", "peg": "PEG", "peg_z": "PEG Z", "signal_z": "Signal Z",
+                                     "fwd1y": "1Y return %",
                                      "fwd3y": "3Y CAGR %", "fwd5y": "5Y CAGR %"}).round(2)
             sl.index = sl.index.strftime("%d %b %Y")
             st.dataframe(sl, width="stretch")
@@ -745,8 +941,86 @@ def main():
                        "‘Fresh signals’ are closer to what a real investor would act on. Past behaviour is "
                        "no guarantee of future returns.")
 
-    # ---- Tab 2: PEG with percentile or sigma bands
+    # ---- Tab: valuation ratios
     with tabs[2]:
+        snap = ratio_snapshot(d, cfg)
+        st.subheader("Where every ratio stands today")
+
+        def _zcol(v):
+            if v is None or pd.isna(v):
+                return ""
+            return f"background-color:{zone_of(v)[1]};color:white"
+        st.dataframe(snap.style.map(_zcol, subset=["Aligned Z (− = cheap)"]), width="stretch", hide_index=True)
+        st.caption("Aligned Z flips yield-type ratios (dividend yield, earnings yield, bond-equity gap) so that, for "
+                   "every ratio, negative = cheap and positive = expensive. ROE and payout are shown for context only.")
+
+        # chart 1: aligned Z of all ratios
+        fz = go.Figure()
+        pal = {"peg": "#1f3b73", "pe": "#8e44ad", "pb": "#e07a1f", "pbg": "#b5651d", "dy": "#2a9d8f",
+               "ey": "#1b7f3b", "gap": "#d62828"}
+        for k, lab, sg in RATIOS:
+            if sg and d[f"{k}_za"].notna().any():
+                fz.add_trace(go.Scatter(x=d.index, y=d[f"{k}_za"].clip(-4.5, 4.5), name=lab, mode="lines",
+                                        line=dict(color=pal.get(k), width=1.6 if k == "peg" else 1.1),
+                                        visible=True if k in ("peg", "pb", "dy", "gap") else "legendonly"))
+        for lo, hi, _, colr in ZONES:
+            fz.add_hrect(y0=max(lo, -4.5), y1=min(hi, 4.5), fillcolor=colr, opacity=0.08, line_width=0)
+        fz.add_hline(y=0, line_color="#555")
+        fz.update_layout(height=520, hovermode="x unified", yaxis_range=[-4.5, 4.5],
+                         title="Aligned Z-scores (− = cheap) — click legend items to show/hide",
+                         legend=dict(orientation="h", y=-0.15))
+        st.plotly_chart(fz, width="stretch")
+
+        cA, cB = st.columns(2)
+        with cA:  # ROE & payout
+            fr = make_subplots(specs=[[{"secondary_y": True}]])
+            fr.add_trace(go.Scatter(x=d.index, y=d["roe"], name="ROE % (P/B ÷ P/E)", line=dict(color="#1f3b73")))
+            fr.add_trace(go.Scatter(x=d.index, y=d["payout"], name="Payout % (DY × P/E)",
+                                    line=dict(color="#e07a1f", width=1)), secondary_y=True)
+            fr.update_yaxes(title_text="ROE %", secondary_y=False)
+            fr.update_yaxes(title_text="Payout %", secondary_y=True)
+            fr.update_layout(height=400, hovermode="x unified", title="Return on equity and payout ratio",
+                             legend=dict(orientation="h", y=-0.2))
+            st.plotly_chart(fr, width="stretch")
+        with cB:  # earnings yield vs G-Sec
+            fg = make_subplots(specs=[[{"secondary_y": True}]])
+            fg.add_trace(go.Scatter(x=d.index, y=d["ey"], name="Earnings yield %", line=dict(color="#1b7f3b")))
+            if d["gsec"].notna().any():
+                fg.add_trace(go.Scatter(x=d.index, y=d["gsec"], name="10Y G-Sec %", line=dict(color="#555")))
+                fg.add_trace(go.Scatter(x=d.index, y=d["gap"], name="Gap (EY − G-Sec)", fill="tozeroy",
+                                        line=dict(color="#d62828", width=1)), secondary_y=True)
+            fg.update_yaxes(title_text="%", secondary_y=False)
+            fg.update_yaxes(title_text="Gap, % points", secondary_y=True)
+            fg.update_layout(height=400, hovermode="x unified", title="Earnings yield vs 10-year G-Sec",
+                             legend=dict(orientation="h", y=-0.2))
+            st.plotly_chart(fg, width="stretch")
+            if not d["gsec"].notna().any():
+                st.info("10Y G-Sec history couldn't be loaded from FRED; enter the latest yield in the sidebar "
+                        "to see today's gap.")
+            else:
+                st.caption("10Y G-Sec: FRED / OECD monthly series INDIRLTLT01STM (lags a month or two; override the "
+                           "latest value in the sidebar).")
+
+        # chart: book value & dividend per index unit + growth
+        fb2 = make_subplots(rows=1, cols=2, subplot_titles=("Book value & dividend per index unit (log)",
+                                                            f"{cfg['years']}-year growth (CAGR %)"))
+        fb2.add_trace(go.Scatter(x=d.index, y=d["bvps"], name="Book value / unit (Close ÷ P/B)",
+                                 line=dict(color="#e07a1f")), 1, 1)
+        fb2.add_trace(go.Scatter(x=d.index, y=d["dps"], name="Dividend / unit (Close × DY)",
+                                 line=dict(color="#2a9d8f")), 1, 1)
+        fb2.add_trace(go.Scatter(x=d.index, y=d["eps"], name="EPS / unit (Close ÷ P/E)",
+                                 line=dict(color="#1f3b73", width=1)), 1, 1)
+        for k, col, lab in (("bv_cagr", "#e07a1f", "Book value CAGR"), ("dps_cagr", "#2a9d8f", "Dividend CAGR"),
+                            ("cagr", "#1f3b73", "EPS CAGR")):
+            fb2.add_trace(go.Scatter(x=d.index, y=d[k], name=lab, line=dict(color=col, dash="dot")), 1, 2)
+        fb2.update_yaxes(type="log", row=1, col=1)
+        fb2.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(fb2, width="stretch")
+        st.caption("P/B-to-growth = P/B ÷ book-value CAGR (same window and minimum-growth rule as PEG). "
+                   "Book value, dividends and EPS per index unit are implied from the published ratios.")
+
+    # ---- Tab 2: PEG with percentile or sigma bands
+    with tabs[3]:
         fig = go.Figure()
         if cfg["bands"].startswith("Percentile"):
             pb = pct_bands(d["peg"], cfg["zmode"], cfg["zwin"], bpy)
@@ -783,7 +1057,7 @@ def main():
         st.plotly_chart(f2, width="stretch")
 
     # ---- Tab 3: EPS & growth
-    with tabs[3]:
+    with tabs[4]:
         fig = make_subplots(specs=[[{"secondary_y": True}]])
         fig.add_trace(go.Scatter(x=d.index, y=d["eps"], name="EPS (Close/PE)", line=dict(color="#bbb", width=1)))
         fig.add_trace(go.Scatter(x=d.index, y=d["eps_used"], name="EPS used (smoothed)",
@@ -796,11 +1070,11 @@ def main():
         fig.update_layout(height=520, hovermode="x unified")
         st.plotly_chart(fig, width="stretch")
         st.caption("Red dotted line = minimum growth; below it PEG is treated as undefined. "
-                   "Note: NSE switched NIFTY P/E from standalone to consolidated earnings from 31-Mar-2021, "
+                   "Note: NSE switched index P/E from standalone to consolidated earnings from 31-Mar-2021, "
                    "which shows up as a step in derived EPS and briefly lifts growth.")
 
     # ---- Tab 4: valuation basics
-    with tabs[4]:
+    with tabs[5]:
         cols = [c for c in ["pe", "pb", "dy"] if c in d.columns and d[c].notna().any()]
         fig = make_subplots(rows=len(cols), cols=1, shared_xaxes=True, vertical_spacing=0.05,
                             subplot_titles=[{"pe": "P/E", "pb": "P/B", "dy": "Dividend yield %"}[c] for c in cols])
@@ -811,10 +1085,10 @@ def main():
         st.plotly_chart(fig, width="stretch")
 
     # ---- Tab 5: drawdowns
-    with tabs[5]:
+    with tabs[6]:
         ddser = (d["close"] / d["close"].cummax() - 1) * 100
         fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05,
-                            subplot_titles=("NIFTY drawdown from closing high (%)", "PEG Z-score"))
+                            subplot_titles=(f"{IDX} drawdown from closing high (%)", "PEG Z-score"))
         fig.add_trace(go.Scatter(x=d.index, y=ddser, fill="tozeroy", line=dict(color="#d62828", width=1),
                                  name="Drawdown %"), 1, 1)
         fig.add_hline(y=-cfg["dd"], line_dash="dot", line_color="#555", row=1, col=1)
@@ -827,35 +1101,37 @@ def main():
         fig.update_layout(height=640, hovermode="x unified", showlegend=False)
         st.plotly_chart(fig, width="stretch")
         if episodes.empty:
-            st.info(f"No NIFTY falls of {cfg['dd']}% or more in this history.")
+            st.info(f"No {IDX} falls of {cfg['dd']}% or more in this history.")
         else:
             st.dataframe(episodes.drop(columns=["_p", "_t"]), width="stretch", hide_index=True)
             st.caption("Shaded spans run from the pre-fall closing high to the trough. Compare PEG Z at the peak "
                        "with where it ended at the trough.")
 
     # ---- Tab 6: summary + back-test
-    with tabs[6]:
+    with tabs[7]:
         l, r = st.columns([1, 1.4])
         with l:
             st.subheader("Summary")
             st.dataframe(summ, width="stretch", hide_index=True)
         with r:
-            st.subheader("Forward NIFTY returns by PEG zone")
+            st.subheader(f"Forward {IDX} returns by PEG zone ({RB})")
             st.dataframe(zone_tbl, width="stretch")
-            st.caption("Forward NIFTY price returns (no dividends) from each bar, grouped by that bar's PEG zone. "
+            st.caption("Forward returns from each bar, grouped by that bar's PEG zone. "
                        "Overlapping windows — treat as descriptive, not a statistically independent test.")
 
     # ---- Tab 7: data & export
-    with tabs[7]:
-        show = d[[c_ for c_ in ["close", "pe", "pb", "dy", "eps", "eps_used", "cagr", "peg", "peg_mu", "peg_sd",
-                                "peg_z", "pe_z"] if c_ in d.columns]]
+    with tabs[8]:
+        show = d[[c_ for c_ in ["close", "tri", "pe", "pb", "dy", "ey", "roe", "payout", "gsec", "gap", "eps",
+                                "eps_used", "cagr", "bvps", "bv_cagr", "dps", "dps_cagr", "peg", "pbg",
+                                "peg_z", "pe_z", "pb_z", "pbg_z", "dy_z", "ey_z", "gap_z", "roe_z"]
+                  if c_ in d.columns]]
         st.dataframe(show.iloc[::-1].round(3), width="stretch", height=420)
         c1, c2, c3 = st.columns(3)
-        c1.download_button("⬇️ PEG-Z table (CSV)", show.to_csv().encode(),
-                           f"nifty_peg_z_{datetime.now():%Y%m%d}.csv", "text/csv")
-        raw = df[[c_ for c_ in ["date", "close", "pe", "pb", "dy"] if c_ in df.columns]]
-        c2.download_button("⬇️ Raw data → data/nifty50_valuation.csv",
-                           raw.to_csv(index=False).encode(), "nifty50_valuation.csv", "text/csv",
+        c1.download_button("⬇️ Ratios & Z table (CSV)", show.to_csv().encode(),
+                           f"{slug(IDX)}_peg_z_{datetime.now():%Y%m%d}.csv", "text/csv")
+        raw = df[[c_ for c_ in ["date", "close", "pe", "pb", "dy", "tri"] if c_ in df.columns]]
+        c2.download_button(f"⬇️ Raw data → data/{slug(IDX)}.csv",
+                           raw.to_csv(index=False).encode(), f"{slug(IDX)}.csv", "text/csv",
                            help="Commit this file to your repo's data/ folder so the app loads instantly "
                                 "and only tops up new days.")
         if c3.button("📄 Build PDF report"):
@@ -866,7 +1142,7 @@ def main():
                     st.error(f"PDF failed: {e}")
         if st.session_state.get("pdf"):
             c3.download_button("⬇️ Download PDF", st.session_state["pdf"],
-                               f"NIFTY_PEG_Z_report_{datetime.now():%Y%m%d}.pdf", "application/pdf")
+                               f"{slug(IDX).upper()}_PEG_Z_report_{datetime.now():%Y%m%d}.pdf", "application/pdf")
 
     st.markdown("---")
     st.caption("Data: NSE Indices Ltd (niftyindices.com). P/E history starts 1999. "
