@@ -41,7 +41,9 @@ NI_HEADERS = {
     "Referer": NI_BASE + "/reports/historical-data",
     "X-Requested-With": "XMLHttpRequest",
 }
-FIRST_PE_YEAR = 1999  # NiftyIndices P/E history for NIFTY 50 begins Jan 1999
+NI_MAPPING = "https://liveindexsa.niftyindices.com/assets/json/IndexMapping.json"
+FIRST_PE_YEAR = 1999
+CHUNK_YEARS = 5  # multi-year ranges are accepted; 5-year chunks keep each response small  # NiftyIndices P/E history for NIFTY 50 begins Jan 1999
 
 ZONES = [  # (lower, upper, label, colour)
     (-np.inf, -2.0, "Deep value", "#1b7f3b"),
@@ -73,7 +75,7 @@ def standardise(df: pd.DataFrame) -> pd.DataFrame:
         n = _norm(c)
         if n in ("date", "historicaldate", "datetime", "timestamp"):
             mapping[c] = "date"
-        elif n in ("close", "closingindexvalue", "closeprice", "nifty", "nifty50"):
+        elif n in ("close", "closingindexvalue", "closeprice", "nifty", "nifty50", "eodcloseindexval"):
             mapping[c] = "close"
         elif n in ("pe", "peratio", "p/e"):
             mapping[c] = "pe"
@@ -108,49 +110,68 @@ def merge_frames(frames):
     return base.reset_index().sort_values("date")
 
 
-def _ni_post(session, url, index_name, start, end):
-    cinfo = "{'name':'%s','startDate':'%s','endDate':'%s','indexName':'%s'}" % (
-        index_name, start.strftime("%d-%b-%Y"), end.strftime("%d-%b-%Y"), index_name)
-    r = session.post(url, headers=NI_HEADERS, data=json.dumps({"cinfo": cinfo}), timeout=30)
+def _ni_session():
+    s = requests.Session()
+    s.headers.update({k: v for k, v in NI_HEADERS.items() if k != "Content-Type"})
+    return s
+
+
+def _trading_name(session, index_name: str) -> str:
+    """NiftyIndices expects the 'trading' index name; map it from their public mapping file."""
+    try:
+        r = session.get(NI_MAPPING, timeout=20)
+        mp = {str(i.get("Index_long_name", "")).strip().lower(): str(i.get("Trading_Index_Name", "")).strip()
+              for i in r.json() if isinstance(i, dict)}
+        return mp.get(index_name.strip().lower()) or index_name
+    except Exception:
+        return index_name
+
+
+def _ni_post(session, url, trading_name, start, end):
+    # cinfo must be a JSON string (double quotes) inside a JSON body - the current /BackPage/ API format
+    cinfo = json.dumps({"name": trading_name, "startDate": start.strftime("%d-%b-%Y"),
+                        "endDate": end.strftime("%d-%b-%Y"), "indexName": trading_name})
+    r = session.post(url, json={"cinfo": cinfo}, timeout=40,
+                     headers={"Content-Type": "application/json; charset=UTF-8"})
     r.raise_for_status()
-    txt = r.text.lstrip()
-    if not txt.startswith("{") and not txt.startswith("["):
-        raise PermissionError("NiftyIndices returned a web page instead of data (login required or server blocked)")
+    txt = r.content.decode("utf-8-sig", errors="replace").strip()
+    if txt.startswith("<"):
+        raise PermissionError("NiftyIndices returned a web page instead of data (blocked or redirected)")
     js = json.loads(txt)
-    payload = js.get("d", "[]") if isinstance(js, dict) else js
+    payload = js.get("d", js) if isinstance(js, dict) else js
     rows = json.loads(payload) if isinstance(payload, str) else payload
+    if isinstance(rows, dict) and "error" in rows:
+        raise ValueError(f"NiftyIndices error: {rows['error']}")
     return pd.DataFrame(rows)
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def fetch_niftyindices(index_name: str, start_year: int):
-    """Fetch P/E-P/B-DY and closing values year by year from NiftyIndices."""
-    s = requests.Session()
-    try:
-        s.get(NI_BASE + "/reports/historical-data", headers={"User-Agent": NI_HEADERS["User-Agent"]}, timeout=20)
-    except Exception:
-        pass
+    """Fetch P/E-P/B-DY and closing values from NiftyIndices in multi-year chunks."""
+    s = _ni_session()
+    tname = _trading_name(s, index_name)
     pe_parts, px_parts, errors = [], [], []
     today = date.today()
-    for yr in range(start_year, today.year + 1):
-        a, b = date(yr, 1, 1), min(date(yr, 12, 31), today)
-        for url, bucket in ((NI_PEPB, pe_parts), (NI_PRICE, px_parts)):
-            for attempt in range(3):
+    for y0 in range(start_year, today.year + 1, CHUNK_YEARS):
+        a = date(y0, 1, 1)
+        b = min(date(y0 + CHUNK_YEARS - 1, 12, 31), today)
+        for url, bucket, lab in ((NI_PEPB, pe_parts, "P/E"), (NI_PRICE, px_parts, "Close")):
+            for attempt in range(2):
                 try:
-                    d = _ni_post(s, url, index_name, a, b)
+                    d = _ni_post(s, url, tname, a, b)
                     if not d.empty:
                         bucket.append(standardise(d))
                     break
-                except PermissionError as e:  # blocked: no point trying other years
-                    errors.append(str(e))
+                except PermissionError as e:  # blocked: no point trying further chunks
+                    errors.append(f"{a:%Y}-{b:%Y} {lab}: {e}")
                     pe = pd.concat(pe_parts) if pe_parts else pd.DataFrame()
                     px = pd.concat(px_parts) if px_parts else pd.DataFrame()
                     return merge_frames([pe, px]), errors
-                except Exception as e:  # retry, then record
-                    if attempt == 2:
-                        errors.append(f"{yr} {'PE' if url == NI_PEPB else 'Close'}: {e}")
-                    time.sleep(1.0)
-            time.sleep(0.25)
+                except Exception as e:
+                    if attempt == 1:
+                        errors.append(f"{a:%Y}-{b:%Y} {lab}: {e}")
+                    time.sleep(1.5)
+            time.sleep(0.3)
     pe = pd.concat(pe_parts) if pe_parts else pd.DataFrame()
     px = pd.concat(px_parts) if px_parts else pd.DataFrame()
     return merge_frames([pe, px]), errors
@@ -527,10 +548,16 @@ def get_data(cfg):
     # bundled + top-up
     base = load_bundled()
     if base.empty:
-        st.warning("No bundled data file yet (data/nifty50_valuation.csv). NiftyIndices now requires a login for "
-                   "historical data, so this server can't download it. Choose **Upload CSV(s)** in the sidebar "
-                   "and upload the NIFTY 50 'P/E, P/B & Div Yield' and 'Price' CSVs from niftyindices.com.")
-        st.stop()
+        with st.spinner("No bundled data yet — fetching full history from NiftyIndices (about 30 s)…"):
+            df, errs = fetch_niftyindices(cfg["index_name"], cfg["start_year"])
+        if df is None or df.empty or not {"close", "pe"}.issubset(df.columns):
+            st.error("NiftyIndices didn't return data to this server. Choose **Upload CSV(s)** in the sidebar and "
+                     "upload the NIFTY 50 'P/E, P/B & Div Yield' and 'Historical Index Data' CSVs "
+                     "from niftyindices.com/reports/historical-data.")
+            if errs:
+                st.caption("Details: " + "; ".join(errs[:4]))
+            st.stop()
+        return df, errs
     last = base["date"].max()
     if (pd.Timestamp.today() - last).days > 3:
         with st.spinner(f"Trying to top up data after {last:%d-%b-%Y}…"):
