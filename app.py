@@ -30,8 +30,8 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BUNDLED_CSV = os.path.join(APP_DIR, "data", "nifty50_valuation.csv")
 
 NI_BASE = "https://www.niftyindices.com"
-NI_PEPB = NI_BASE + "/Backpage.aspx/getpepbHistoricaldataDBtoString"
-NI_PRICE = NI_BASE + "/Backpage.aspx/getHistoricaldatatabletoString"
+NI_PEPB = NI_BASE + "/BackPage/getpepbHistoricaldataDBtoString"
+NI_PRICE = NI_BASE + "/BackPage/getHistoricaldatatabletoString"
 NI_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
@@ -113,7 +113,11 @@ def _ni_post(session, url, index_name, start, end):
         index_name, start.strftime("%d-%b-%Y"), end.strftime("%d-%b-%Y"), index_name)
     r = session.post(url, headers=NI_HEADERS, data=json.dumps({"cinfo": cinfo}), timeout=30)
     r.raise_for_status()
-    payload = r.json().get("d", "[]")
+    txt = r.text.lstrip()
+    if not txt.startswith("{") and not txt.startswith("["):
+        raise PermissionError("NiftyIndices returned a web page instead of data (login required or server blocked)")
+    js = json.loads(txt)
+    payload = js.get("d", "[]") if isinstance(js, dict) else js
     rows = json.loads(payload) if isinstance(payload, str) else payload
     return pd.DataFrame(rows)
 
@@ -137,6 +141,11 @@ def fetch_niftyindices(index_name: str, start_year: int):
                     if not d.empty:
                         bucket.append(standardise(d))
                     break
+                except PermissionError as e:  # blocked: no point trying other years
+                    errors.append(str(e))
+                    pe = pd.concat(pe_parts) if pe_parts else pd.DataFrame()
+                    px = pd.concat(px_parts) if px_parts else pd.DataFrame()
+                    return merge_frames([pe, px]), errors
                 except Exception as e:  # retry, then record
                     if attempt == 2:
                         errors.append(f"{yr} {'PE' if url == NI_PEPB else 'Close'}: {e}")
@@ -518,14 +527,19 @@ def get_data(cfg):
     # bundled + top-up
     base = load_bundled()
     if base.empty:
-        st.warning("No bundled data/nifty50_valuation.csv found — doing a full live fetch.")
-        with st.spinner("Fetching history from NiftyIndices…"):
-            return fetch_niftyindices(cfg["index_name"], cfg["start_year"])
+        st.warning("No bundled data file yet (data/nifty50_valuation.csv). NiftyIndices now requires a login for "
+                   "historical data, so this server can't download it. Choose **Upload CSV(s)** in the sidebar "
+                   "and upload the NIFTY 50 'P/E, P/B & Div Yield' and 'Price' CSVs from niftyindices.com.")
+        st.stop()
     last = base["date"].max()
     if (pd.Timestamp.today() - last).days > 3:
-        with st.spinner(f"Topping up data after {last:%d-%b-%Y}…"):
-            top, errs = fetch_niftyindices(cfg["index_name"], last.year)
-        base = merge_frames([base, top])
+        with st.spinner(f"Trying to top up data after {last:%d-%b-%Y}…"):
+            top, terrs = fetch_niftyindices(cfg["index_name"], last.year)
+        if top is not None and not top.empty:
+            base = merge_frames([base, top])
+        else:
+            st.info(f"Using bundled data up to {last:%d %b %Y} (NiftyIndices top-up not reachable from this server). "
+                    "Upload newer CSVs in the sidebar's 'Upload CSV(s)' mode to extend it.")
     return base, errs
 
 
