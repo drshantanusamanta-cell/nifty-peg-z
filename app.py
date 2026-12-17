@@ -1002,13 +1002,30 @@ with tab_rs:
         (s3, "Extended / Exhaustion", "Expensive Valuation", "#f43f5e", ["Exhaustion / Trim", "Extended Leader"]),
         (s4, "Value Traps", "Cheap + Lagging RS", "#f59e0b", ["Value Trap"]),
     ]
+    from core.rs_analytics import LOWER_IS_CHEAPER
+
+    _sign = 1.0 if LOWER_IS_CHEAPER.get(rs_metric_key, True) else -1.0
+
+    def _cheap(it):  # signed valuation Z: negative = cheap, whatever the basis
+        vz = it.get("val_z")
+        return _sign * vz if vz is not None else 0.0
+
+    # Strongest candidates first in each bucket
+    bucket_sort = {
+        "Value Inflection": lambda it: (_cheap(it), -(it.get("alpha_1m") or 0)),
+        "Momentum Leaders": lambda it: (-(it.get("alpha_3m") or -999), _cheap(it)),
+        "Extended / Exhaustion": lambda it: (-_cheap(it), it.get("alpha_1m") or 0),
+        "Value Traps": lambda it: (_cheap(it), it.get("alpha_1m") or 0),
+    }
+    bucket_members: dict[str, list] = {}
     for col, title, sub, clr, sig_names in bucket_defs:
-        matches = [it for it in rs_items if it["signal"] in sig_names]
+        matches = sorted([it for it in rs_items if it["signal"] in sig_names], key=bucket_sort[title])
+        bucket_members[title] = matches
         with col:
             st.markdown(
                 f"<div class='signal-card' style='border-color:{clr}55;'>"
                 f"<div style='font-weight:700;color:{clr};'>{title} ({len(matches)})</div>"
-                f"<div style='font-size:11px;color:#94a3b8;margin-bottom:6px;'>{sub}</div>"
+                f"<div style='font-size:11px;color:#94a3b8;margin-bottom:6px;'>{sub} · top 8 shown</div>"
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -1022,6 +1039,42 @@ with tab_rs:
                     if st.button(lbl, key=f"sig_{title}_{it['index_name']}", width="stretch"):
                         st.session_state.selected_index = it["index_name"]
                         st.rerun()
+
+    # Full lists: every member of each bucket, sortable, with CSV export
+    with st.expander(f"📋 Full bucket lists — all {sum(len(v) for v in bucket_members.values())} names "
+                     f"({rs_cat}, vs {benchmark})", expanded=False):
+        st.caption("Click a column header to sort. Order shown: strongest candidates first "
+                   "(Value Inflection / Value Traps: cheapest; Momentum: highest 3M alpha; Extended: most expensive).")
+        btabs = st.tabs([f"{t} ({len(bucket_members[t])})" for _, t, _, _, _ in bucket_defs])
+        for (_, title, _, _, _), bt_tab in zip(bucket_defs, btabs):
+            with bt_tab:
+                rows = bucket_members[title]
+                if not rows:
+                    st.caption("None in current filter.")
+                    continue
+                full = pd.DataFrame([{
+                    "Name": it["index_name"],
+                    "Company": (catalog_map.get(it["index_name"]) or {}).get("name", "") if "catalog_map" in globals() else "",
+                    "Category": it.get("category"),
+                    "Signal": it.get("signal"),
+                    "Val Z": it.get("val_z"),
+                    "1M Alpha %": it.get("alpha_1m"),
+                    "3M Alpha %": it.get("alpha_3m"),
+                    "6M Alpha %": it.get("alpha_6m"),
+                    "RRG Quadrant": it.get("quadrant"),
+                    "RS > 50-DMA": it.get("rs_above_50dma"),
+                    "Reason": it.get("signal_reason"),
+                } for it in rows])
+                if not full["Company"].astype(bool).any():
+                    full = full.drop(columns=["Company"])
+                st.dataframe(full, width="stretch", hide_index=True, height=min(600, 38 + 35 * len(full)),
+                             column_config={"Val Z": st.column_config.NumberColumn(format="%+.2f"),
+                                            "1M Alpha %": st.column_config.NumberColumn(format="%+.1f"),
+                                            "3M Alpha %": st.column_config.NumberColumn(format="%+.1f"),
+                                            "6M Alpha %": st.column_config.NumberColumn(format="%+.1f")})
+                st.download_button(f"Download {title} CSV", full.to_csv(index=False).encode("utf-8"),
+                                   file_name=f"bucket_{title.split(' ')[0].lower()}_{benchmark.replace(' ', '_').lower()}.csv",
+                                   mime="text/csv", key=f"dl_{title}")
 
     # RRG Quadrant Chart
     rrg_df = pd.DataFrame([it for it in rs_items if it.get("rs_ratio") is not None and it.get("rs_momentum") is not None])
