@@ -15,7 +15,7 @@ Streamlit app for all **148 Nifty equity indices** from `niftyindices.com`, plus
   6. Earnings yield % (1/PE) Z
   7. Bond-equity gap (EY – 10Y G-Sec) Z
 - **Relative strength vs NIFTY 500** (default) or **NIFTY 50**: plain-words sector breadth summary, 4 signal buckets (*Value Inflection*, *Momentum Leaders*, *Extended / Exhaustion*, *Value Traps*), Relative Rotation Graph (RRG), and historical forward-return check of each regime.
-- **🧪 Backtest Lab:** build your own entry rule from 34 valuation and momentum metrics (P/E, P/B, PEG YoY and 3Y/5Y-CAGR, P/B-to-growth, yields, bond-equity gap and their Z-scores; RS-Ratio/Momentum, RS vs its 50/200-DMA, Mansfield RS, 1/3/6M alpha; 1–12M returns, price vs 50/200-DMA, RSI, distance from 52-week high). Conditions combine with AND/OR, support "crosses above/below", and can require an RRG quadrant. Presets cover the original PEG Z < −1 test and the four bucket rules. Results show forward returns at 1M, 3M, 6M, 1Y, 3Y and 5Y, absolute and vs the benchmark, for fresh signals vs every day vs all days, with a downloadable signal list.
+- **🧪 Backtest Lab:** build your own entry rule from 34 valuation and momentum metrics (P/E, P/B, PEG YoY and 3Y/5Y-CAGR, P/B-to-growth, yields, bond-equity gap and their Z-scores; RS-Ratio/Momentum, RS vs its 50/200-DMA, Mansfield RS, 1/3/6M alpha; 1–12M returns, price vs 50/200-DMA, RSI, distance from 52-week high). Conditions combine with AND/OR, support "crosses above/below", and can require an RRG quadrant. Presets cover the original PEG Z < −1 test and the four bucket rules. Results show forward returns at 1M, 3M, 6M, 1Y, 3Y and 5Y, absolute and vs the benchmark, for fresh signals vs every day vs all days, with a downloadable signal list. **🔎 Who meets this rule today?** runs the same rule across all 148 indices using a nightly snapshot of every metric (default settings), lists the matches, opens any of them, and exports CSV.
 - **Linked crosshair**: hovering any panel draws one vertical line through every panel and one box with every value for that date.
 - **148-index valuation screener** and **valuation matrix**, with CSV export.
 
@@ -36,6 +36,8 @@ Update manually:
 python update_data.py          # only new data
 python update_data.py --full   # re-download everything
 ```
+
+**Precomputed nightly outputs** (default scores, today's metric snapshot) are not committed to `main`, since they change completely every night. The Action force-pushes them to the repo's **`cache` branch** (one commit, no history), and the app downloads them from there.
 
 ## Run locally
 ```bash

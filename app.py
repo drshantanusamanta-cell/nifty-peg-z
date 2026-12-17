@@ -809,6 +809,17 @@ with tab_charts:
             bt_df.columns = ["Regime", "Weekly Samples", "3M Avg Alpha %", "3M Win Rate %", "6M Avg Alpha %", "6M Win Rate %"]
             st.dataframe(bt_df, width="stretch", hide_index=True)
 
+from core.scan import evaluate_latest as scan_evaluate
+from core.precomputed import read_scan
+
+SCAN_NOUN, SCAN_PEG_ZWIN = "Nifty index", 10
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_scan_snapshot(cache_nonce: int):
+    return read_scan()
+
+
 # ==================== TAB: BACKTEST LAB (custom entry rules, forward returns) ====================
 from core.backtest import (HORIZONS as BT_HORIZONS, LABEL_TO_KEY as BT_KEY, METRICS as BT_METRICS, OPS as BT_OPS,
                            PRESETS as BT_PRESETS, QUADRANTS as BT_QUADS, build_frame as bt_build_frame,
@@ -971,6 +982,59 @@ with tab_peg:
             st.caption("‘Every day’ rows count overlapping windows, so they look more certain than they are; "
                        "‘Fresh signals’ are closer to what an investor would act on. Past behaviour is no "
                        "guarantee of future returns.")
+
+    # ---------------- Who meets this rule today? ----------------
+    st.divider()
+    st.markdown(f"#### 🔎 Who meets this rule today? — every {SCAN_NOUN} vs {benchmark}")
+    _scan = load_scan_snapshot(st.session_state.cache_nonce)
+    if _scan is None:
+        st.info("Today's snapshot isn't available yet — it is built every evening by the update job.")
+    elif not rules and not bt_quads:
+        st.caption("Add a condition above to scan.")
+    else:
+        if (float(lookback_years) != 3.0 or window_mode != "calendar" or int(peg_years) != 3
+                or int(peg_zwin) != SCAN_PEG_ZWIN):
+            st.warning(f"The scan uses the nightly snapshot at default settings (3Y calendar Z lookback, PEG 3-year "
+                       f"CAGR, PEG Z window {SCAN_PEG_ZWIN}Y). Your current settings differ, so Z-score conditions "
+                       "may match slightly differently from the back-test above.")
+        hits = scan_evaluate(_scan, benchmark, rules, bt_join, bt_quads)
+        snap_date = _scan.loc[_scan["day"] == "t0", "date"].max()
+        cmap_ = {m["index_name"]: m for m in catalog}
+        n_all = _scan.loc[(_scan["day"] == "t0") & (_scan["benchmark"] == benchmark), "name"].nunique()
+        st.markdown(f"**{len(hits)}** of {n_all} match today (snapshot {snap_date}).")
+        if len(hits):
+            used_keys = list(dict.fromkeys(k for k, _, _ in rules))
+            show = pd.DataFrame({
+                "Name": hits.index,
+                "Company": [cmap_.get(n, {}).get("name", "") for n in hits.index],
+                "Category": [cmap_.get(n, {}).get("category", "") for n in hits.index],
+            })
+            for k in used_keys:
+                show[BT_METRICS[k][0]] = hits[k].to_numpy()
+            for k in ("pe_z", "pb_z", "alpha_1m", "alpha_3m", "rs_ratio"):
+                if k not in used_keys:
+                    show[BT_METRICS[k][0]] = hits[k].to_numpy()
+            show["RRG quadrant"] = hits["quadrant"].to_numpy()
+            if not show["Company"].astype(bool).any():
+                show = show.drop(columns=["Company"])
+            k0, op0, _ = rules[0] if rules else (None, None, None)
+            if k0:
+                show = show.sort_values(BT_METRICS[k0][0], ascending=op0 in ("<", "≤", "crosses below"),
+                                        na_position="last")
+            st.dataframe(show.round(2), width="stretch", hide_index=True, height=min(560, 38 + 35 * len(show)))
+            o1, o2, o3 = st.columns([2, 1, 1])
+            with o1:
+                pick_hit = st.selectbox("Open one in the app", list(show["Name"]), key="scan_pick")
+            with o2:
+                st.write("")
+                if st.button("Open", key="scan_open", width="stretch"):
+                    st.session_state.selected_index = pick_hit
+                    st.rerun()
+            with o3:
+                st.write("")
+                st.download_button("Download matches CSV", show.round(2).to_csv(index=False).encode("utf-8"),
+                                   file_name="rule_matches_today.csv", mime="text/csv", width="stretch")
+
 
 # ==================== TAB 2: RELATIVE STRENGTH & INSIGHTS ====================
 with tab_rs:

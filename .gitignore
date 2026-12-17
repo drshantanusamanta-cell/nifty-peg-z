@@ -10,3 +10,6 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# Precomputed nightly outputs (published to the 'cache' branch, not main)
+data/cache/

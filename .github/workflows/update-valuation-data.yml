@@ -44,3 +44,15 @@ jobs:
             git commit -m "Data: NiftyIndices update $(date -u +%Y-%m-%d)"
             git push
           fi
+
+      - name: Publish precomputed scan to the cache branch (overwritten daily, no history)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd data/cache
+          git init -q -b cache
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Precomputed scan $(date -u +%Y-%m-%d)"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" cache

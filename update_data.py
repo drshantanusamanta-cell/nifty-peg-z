@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.nifty_client import NiftyIndicesClient  # noqa: E402
 from core.storage import IndexStorage  # noqa: E402
 from core.updater import update_gsec, update_index  # noqa: E402
+from core.precomputed import write_scan  # noqa: E402
 
 
 def main() -> int:
@@ -72,6 +73,11 @@ def main() -> int:
 
     # 4. Write changed month files + catalog + G-Sec
     changed = storage.export_history(months if not args.full else None)
+    try:
+        t1 = time.time()
+        print(f"Scan snapshot: {write_scan(storage)} rows ({time.time() - t1:.0f}s)")
+    except Exception as exc:
+        print(f"! scan snapshot failed: {exc}")
     print(
         f"Done in {time.time() - t0:.0f}s: {ok} indices updated ({full_cnt} full backfills), "
         f"{fail} failed, {len(changed)} history files changed."
