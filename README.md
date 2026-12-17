@@ -15,6 +15,8 @@ Streamlit app for all **148 Nifty equity indices** from `niftyindices.com`, plus
   6. Earnings yield % (1/PE) Z
   7. Bond-equity gap (EY – 10Y G-Sec) Z
 - **Relative strength vs NIFTY 500** (default) or **NIFTY 50**: plain-words sector breadth summary, 4 signal buckets (*Value Inflection*, *Momentum Leaders*, *Extended / Exhaustion*, *Value Traps*), Relative Rotation Graph (RRG), and historical forward-return check of each regime.
+- **PEG (3Y/5Y EPS CAGR) & forward returns** tab: PEG = P/E ÷ rolling 3- or 5-year EPS CAGR with its Z-score, and NIFTY returns 1, 3 and 5 years after entering when PEG Z is below your threshold (default −1).
+- **Linked crosshair**: hovering any panel draws one vertical line through every panel and one box with every value for that date.
 - **148-index valuation screener** and **valuation matrix**, with CSV export.
 
 ## Data: fetched once, stored permanently, updated daily

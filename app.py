@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -26,6 +27,7 @@ from core.rs_analytics import (
 )
 from core.storage import IndexStorage
 from core.updater import update_index
+from core.peg_cagr import ZONES, build_peg, entry_backtest, zone_of
 
 st.set_page_config(
     page_title="Nifty Indices — Valuation & RS Terminal",
@@ -135,6 +137,67 @@ METRIC_SPECS: list[dict[str, Any]] = [
 ]
 METRIC_BY_KEY = {m["key"]: m for m in METRIC_SPECS}
 METRIC_BY_LABEL = {m["z_label"]: m for m in METRIC_SPECS}
+
+
+def link_crosshair(fig: go.Figure, n_rows: int) -> go.Figure:
+    """Put every stacked panel on ONE shared x-axis so a single vertical crosshair runs through
+    all panels and one hover box lists every series' value for the hovered date."""
+    import re
+
+    # Candlestick hover is unreliable across linked subplots: add an invisible close-line proxy
+    proxies = []
+    for src in fig.data:
+        if src.type == "candlestick":
+            proxies.append(dict(
+                x=list(src.x), y=list(src.close), yaxis=src.yaxis or "y",
+                ohlc=[[o, h, l] for o, h, l in zip(src.open, src.high, src.low)],
+            ))
+    d = fig.to_dict()
+    lay = d["layout"]
+    extra = []
+    for pr in proxies:
+        extra.append(dict(
+            type="scatter", x=pr["x"], y=pr["y"], xaxis="x", yaxis=pr["yaxis"],
+            mode="lines", line=dict(width=0, color="rgba(0,0,0,0)"), showlegend=False, name="OHLC",
+            customdata=pr["ohlc"],
+            hovertemplate="O %{customdata[0]:,.2f} · H %{customdata[1]:,.2f} · "
+                          "L %{customdata[2]:,.2f} · C %{y:,.2f}",
+        ))
+    for tr in d["data"]:
+        tr["xaxis"] = "x"
+        if tr.get("type") == "candlestick":
+            tr["hoverinfo"] = "skip"
+            continue
+        if tr.get("type", "scatter") == "scatter" and not tr.get("hovertemplate"):
+            tr["hovertemplate"] = "%{y:,.2f}"
+    d["data"] = extra + list(d["data"])  # OHLC first in the hover box
+    for shp in lay.get("shapes", []) or []:
+        if "xref" in shp:
+            shp["xref"] = re.sub(r"^x\d+", "x", shp["xref"])
+    for i in range(2, n_rows + 1):
+        lay.pop(f"xaxis{i}", None)
+    xa = lay.setdefault("xaxis", {})
+    xa.pop("matches", None)
+    xa.update(
+        anchor=f"y{n_rows}" if n_rows > 1 else "y",
+        showticklabels=True,
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikedash="dot",
+        spikethickness=1,
+        spikecolor="#cbd5e1",
+    )
+    for i in range(1, n_rows + 1):
+        ya = lay.setdefault("yaxis" if i == 1 else f"yaxis{i}", {})
+        ya["anchor"] = "x"
+    lay["hovermode"] = "x unified"
+    lay["hoversubplots"] = "axis"
+    lay["spikedistance"] = -1
+    lay["hoverlabel"] = dict(bgcolor="rgba(15,23,42,0.92)", bordercolor="#334155", font=dict(size=12),
+                             namelength=-1)
+    lay.setdefault("xaxis", {})["hoverformat"] = "%d %b %Y"
+    return go.Figure(d)
 
 
 @st.cache_resource
@@ -476,9 +539,10 @@ for col, spec in zip(strip_cols, METRIC_SPECS):
 st.write("")
 
 # ---------------- Main Tabs ----------------
-tab_charts, tab_rs, tab_screener, tab_matrix = st.tabs(
+tab_charts, tab_peg, tab_rs, tab_screener, tab_matrix = st.tabs(
     [
         "📊 Price / Candlestick & Z-Score Charts",
+        "📈 PEG (3Y/5Y CAGR) & Forward Returns",
         "🧭 Relative Strength & Trading Insights",
         "📋 All Indices Screener (7 Metrics)",
         "🎯 Valuation Matrix",
@@ -692,6 +756,7 @@ with tab_charts:
         )
         fig.update_xaxes(showgrid=True, gridcolor="#1e293b", rangeslider_visible=False)
         fig.update_yaxes(showgrid=True, gridcolor="#1e293b")
+        fig = link_crosshair(fig, n_rows)
         st.plotly_chart(fig, width="stretch")
 
         if rs_backtest:
@@ -699,6 +764,139 @@ with tab_charts:
             bt_df = pd.DataFrame(rs_backtest)
             bt_df.columns = ["Regime", "Weekly Samples", "3M Avg Alpha %", "3M Win Rate %", "6M Avg Alpha %", "6M Win Rate %"]
             st.dataframe(bt_df, width="stretch", hide_index=True)
+
+# ==================== TAB: PEG (3Y/5Y EPS CAGR) & FORWARD RETURNS ====================
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_peg(index_name: str, cache_nonce: int, **cfg: Any) -> pd.DataFrame:
+    del cache_nonce
+    return build_peg(storage.get_daily_df(index_name), **cfg)
+
+
+with tab_peg:
+    st.caption(
+        "PEG = P/E ÷ rolling N-year EPS CAGR (in % points), where index EPS = Close ÷ P/E. "
+        "Undefined when growth is below the minimum. Back-test returns are price returns "
+        "(dividends not included), annualised."
+    )
+    p1, p2, p3, p4, p5, p6 = st.columns(6)
+    with p1:
+        peg_years = st.radio("EPS CAGR window", [3, 5], horizontal=True, format_func=lambda v: f"{v}-year")
+    with p2:
+        peg_freq = st.radio("Frequency", ["Daily", "Weekly", "Monthly"], index=1, horizontal=True)
+    with p3:
+        peg_zmode = st.radio("Z baseline", ["Rolling", "Full history"], horizontal=True)
+    with p4:
+        peg_zwin = st.slider("Rolling window (yrs)", 3, 20, 10, disabled=peg_zmode != "Rolling")
+    with p5:
+        peg_thr = st.number_input("Buy when PEG Z below", -3.0, 1.0, -1.0, 0.25)
+    with p6:
+        peg_cool = st.slider("Gap between signals (months)", 1, 24, 6)
+    with st.expander("PEG fine-tuning"):
+        q1, q2, q3, q4 = st.columns(4)
+        peg_min_g = q1.number_input("Minimum growth for valid PEG (%)", 0.0, 20.0, 2.0, 0.5)
+        peg_cap = q2.number_input("Cap PEG at (0 = no cap)", 0.0, 50.0, 5.0, 0.5)
+        peg_smooth = q3.slider("EPS smoothing (rolling median, days)", 1, 90, 21)
+        peg_fill = q4.checkbox("Bridge short PEG gaps (≤5 bars)", True)
+
+    pd_ = cached_peg(
+        selected_index, st.session_state.cache_nonce,
+        years=int(peg_years), min_growth=float(peg_min_g), cap=float(peg_cap) or None,
+        smooth_days=int(peg_smooth), freq=peg_freq,
+        zmode="rolling" if peg_zmode == "Rolling" else "expanding", zwin=int(peg_zwin), bridge_gaps=bool(peg_fill),
+    )
+    if pd_.empty or pd_["peg_z"].dropna().empty:
+        st.info("Not enough P/E history for this index to compute a PEG Z-score.")
+    else:
+        last_v = pd_.dropna(subset=["peg_z"]).iloc[-1]
+        zl, _ = zone_of(last_v["peg_z"])
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(f"{peg_years}Y EPS CAGR", f"{last_v['cagr']:.1f}%" if pd.notna(last_v["cagr"]) else "n/a")
+        m2.metric("PEG", f"{last_v['peg']:.2f}" if pd.notna(last_v["peg"]) else "n/a")
+        m3.metric("PEG Z", f"{last_v['peg_z']:+.2f}σ", zl, delta_color="off")
+        m4.metric("PEG history from", f"{pd_['peg'].first_valid_index():%b %Y}")
+
+        sig, bt = entry_backtest(pd_, float(peg_thr), int(peg_cool))
+
+        # Chart A: index (log) coloured by PEG zone + entries, PEG and PEG Z with zone bands
+        fa = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.44, 0.22, 0.34],
+                           vertical_spacing=0.045,
+                           subplot_titles=(f"{selected_index} (log) — coloured by PEG zone, ▲ = entry signal",
+                                           f"PEG ({peg_years}Y EPS CAGR)", "PEG Z-score"))
+        zz = pd_["peg_z"]
+        fa.add_trace(go.Scatter(x=pd_.index, y=pd_["close"], mode="lines+markers", name="Close",
+                                line=dict(color="#475569", width=1),
+                                marker=dict(color=[zone_of(v)[1] for v in zz], size=3),
+                                hovertemplate="%{y:,.0f}"), 1, 1)
+        if not sig.empty:
+            fa.add_trace(go.Scatter(x=sig.index, y=sig["close"], mode="markers", name="Entry",
+                                    marker=dict(symbol="triangle-up", size=12, color="#22c55e",
+                                                line=dict(color="white", width=1)),
+                                    customdata=sig[["fwd1y", "fwd3y", "fwd5y"]].round(1).values,
+                                    hovertemplate="%{y:,.0f} · 1Y %{customdata[0]}% · 3Y %{customdata[1]}% · "
+                                                  "5Y %{customdata[2]}% CAGR"), 1, 1)
+        fa.add_trace(go.Scatter(x=pd_.index, y=pd_["peg"], name="PEG", line=dict(color="#ec4899", width=1.4),
+                                hovertemplate="%{y:.2f}"), 2, 1)
+        fa.add_trace(go.Scatter(x=pd_.index, y=pd_["peg_mu"], name="PEG mean",
+                                line=dict(color="#94a3b8", width=1, dash="dash"), hovertemplate="%{y:.2f}"), 2, 1)
+        fa.add_trace(go.Scatter(x=pd_.index, y=zz.clip(-4.5, 4.5), name="PEG Z",
+                                line=dict(color="#a78bfa", width=1.8), hovertemplate="%{y:+.2f}σ"), 3, 1)
+        fa.add_trace(go.Scatter(x=pd_.index, y=pd_["pe_z"].clip(-4.5, 4.5), name="P/E Z (compare)",
+                                line=dict(color="#f59e0b", width=1, dash="dot"), visible="legendonly",
+                                hovertemplate="%{y:+.2f}σ"), 3, 1)
+        for lo, hi, _lab, col in ZONES:
+            fa.add_hrect(y0=max(lo, -4.5), y1=min(hi, 4.5), fillcolor=col, opacity=0.09, line_width=0, row=3, col=1)
+        fa.add_hline(y=float(peg_thr), line_color="#22c55e", line_dash="dash", row=3, col=1)
+        fa.update_yaxes(type="log", row=1, col=1)
+        fa.update_yaxes(range=[-4.5, 4.5], row=3, col=1)
+        fa.update_layout(template="plotly_dark", paper_bgcolor="#060911", plot_bgcolor="#0b1120", height=820,
+                         margin=dict(l=12, r=12, t=38, b=16),
+                         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1))
+        fa.update_xaxes(showgrid=True, gridcolor="#1e293b")
+        fa.update_yaxes(showgrid=True, gridcolor="#1e293b")
+        st.plotly_chart(link_crosshair(fa, 3), width="stretch")
+        st.markdown(" ".join(
+            f"<span style='background:{col};color:#0b1120;padding:2px 8px;border-radius:6px;margin-right:6px;"
+            f"font-size:12px;font-weight:600'>{lab}: "
+            f"{'≤ ' + str(hi) if lo == -np.inf else (str(lo) + '+' if hi == np.inf else f'{lo} to {hi}')}</span>"
+            for lo, hi, lab, col in ZONES), unsafe_allow_html=True)
+
+        st.markdown(f"#### {selected_index} returns 1, 3 and 5 years after PEG Z < {peg_thr:g}")
+        if sig.empty:
+            st.info("No entries at this threshold — try a higher one (e.g. −0.5).")
+        else:
+            fb = go.Figure()
+            pal = {"Fresh signals": "#22c55e", f"Every bar Z < {peg_thr:g}": "#86efac", "All bars (baseline)": "#64748b"}
+            for lab, col in pal.items():
+                sub = bt[bt["Entries"] == lab]
+                fb.add_trace(go.Bar(x=sub["Horizon"], y=sub["Avg CAGR %"], name=lab, marker_color=col,
+                                    text=[f"{v:.1f}%<br>{p:.0f}% +ve" if pd.notna(v) else "" for v, p in
+                                          zip(sub["Avg CAGR %"], sub["% positive"])],
+                                    textposition="outside"))
+            fb.update_layout(template="plotly_dark", paper_bgcolor="#060911", plot_bgcolor="#0b1120",
+                             barmode="group", height=420, yaxis_title="Average CAGR % (price)",
+                             title="Average annualised return after entry vs all days")
+            st.plotly_chart(fb, width="stretch")
+
+            fc = go.Figure()
+            for h, col in ((1, "#bbf7d0"), (3, "#4ade80"), (5, "#15803d")):
+                fc.add_trace(go.Bar(x=sig.index.strftime("%b %Y"), y=sig[f"fwd{h}y"], name=f"{h}Y CAGR %",
+                                    marker_color=col))
+            fc.add_hline(y=0, line_color="#94a3b8")
+            fc.update_layout(template="plotly_dark", paper_bgcolor="#060911", plot_bgcolor="#0b1120",
+                             barmode="group", height=420, yaxis_title="CAGR %", hovermode="x unified",
+                             title="Outcome of each fresh signal (blank = horizon not reached yet)")
+            st.plotly_chart(fc, width="stretch")
+
+            st.markdown("**Return statistics**")
+            st.dataframe(bt, width="stretch", hide_index=True)
+            st.markdown("**Signal list**")
+            sl = sig.rename(columns={"close": "Index", "peg": "PEG", "peg_z": "PEG Z", "fwd1y": "1Y return %",
+                                     "fwd3y": "3Y CAGR %", "fwd5y": "5Y CAGR %"}).round(2)
+            sl.index = sl.index.strftime("%d %b %Y")
+            st.dataframe(sl, width="stretch")
+            st.caption("‘Every bar’ rows count every bar below the threshold (heavily overlapping windows); "
+                       "‘Fresh signals’ are closer to what an investor would act on. Past behaviour is no "
+                       "guarantee of future returns.")
 
 # ==================== TAB 2: RELATIVE STRENGTH & INSIGHTS ====================
 with tab_rs:
