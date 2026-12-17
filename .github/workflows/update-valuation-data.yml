@@ -1,0 +1,46 @@
+# Daily update of the Nifty Indices Valuation Terminal history (valuation_terminal/data/history).
+# Fetches only new days from niftyindices.com and commits the changed month files.
+# (c) Dr Shantanu Samanta
+name: Update valuation data
+
+on:
+  schedule:
+    # 13:47 UTC = 19:17 IST, Monday-Friday (after NSE publishes P/E, P/B, div yield)
+    - cron: "47 13 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-valuation-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r valuation_terminal/requirements.txt
+
+      - name: Fetch new data
+        run: python valuation_terminal/update_data.py --workers 3
+
+      - name: Commit changed history files
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add valuation_terminal/data/history
+          if git diff --cached --quiet; then
+            echo "No new data."
+          else
+            git commit -m "Data: NiftyIndices update $(date -u +%Y-%m-%d)"
+            git push
+          fi

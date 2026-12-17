@@ -58,3 +58,10 @@ streamlit run app.py
 ```
 
 © Dr Shantanu Samanta · Educational tool, not investment advice.
+
+---
+
+## Also in this repo: Nifty Indices Valuation & RS Terminal
+A second app in [`valuation_terminal/`](valuation_terminal/) — 7 valuation Z-scores and relative-strength rotation for all 148 Nifty equity indices, with full history stored in the repo and updated every weekday by a GitHub Action. Main file: `valuation_terminal/streamlit_app.py`.
+
+© Dr Shantanu Samanta · Educational tool, not investment advice.

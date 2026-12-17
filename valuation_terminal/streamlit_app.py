@@ -1,0 +1,1004 @@
+"""
+Nifty Indices Valuation, Z-Score & Relative Strength Terminal (Streamlit App)
+--------------------
+All NiftyIndices equity indices: PEG, P/E, P/B, P/B-to-growth, dividend yield,
+earnings yield and bond-equity gap Z-scores, plus relative strength / RRG
+rotation vs NIFTY 500 or NIFTY 50.
+
+(c) Dr Shantanu Samanta. For education only - not investment advice.
+"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from typing import Any
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+from core.analytics import compute_screener_summaries, compute_series_and_summary
+from core.nifty_client import IndexInfo, NiftyIndicesClient
+from core.rs_analytics import (
+    compute_relative_strength_series,
+    compute_universe_relative_strength,
+)
+from core.storage import IndexStorage
+from core.updater import update_index
+
+st.set_page_config(
+    page_title="Nifty Indices — Valuation & RS Terminal",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+    menu_items={"About": "Nifty Indices Valuation & RS Terminal · © Dr Shantanu Samanta · "
+                         "Educational tool, not investment advice."},
+)
+
+AUTHOR_LINE = "© Dr Shantanu Samanta · Educational tool, not investment advice."
+
+# Subtle dark-terminal polish
+st.markdown(
+    """
+    <style>
+      .block-container { padding-top: 1.25rem; padding-bottom: 2rem; }
+      div[data-testid="stMetric"] {
+        background: rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(51, 65, 85, 0.65);
+        border-radius: 12px;
+        padding: 12px 14px;
+      }
+      .signal-card {
+        border-radius: 12px;
+        padding: 12px 14px;
+        border: 1px solid rgba(51, 65, 85, 0.7);
+        background: rgba(15, 23, 42, 0.55);
+        margin-bottom: 8px;
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+METRIC_SPECS: list[dict[str, Any]] = [
+    {
+        "key": "peg",
+        "z_label": "PEG (P/E ÷ EPS growth) Z",
+        "short": "PEG Z",
+        "raw": "PEG Ratio",
+        "unit": "x",
+        "color": "#ec4899",
+        "lower_is_cheaper": True,
+        "desc": "P/E divided by YoY implied index EPS growth (Close/PE YoY %, min +1%)",
+    },
+    {
+        "key": "pe",
+        "z_label": "P/E Z",
+        "short": "P/E Z",
+        "raw": "P/E Ratio",
+        "unit": "x",
+        "color": "#a78bfa",
+        "lower_is_cheaper": True,
+        "desc": "Price-to-Earnings multiple published by NSE Indices",
+    },
+    {
+        "key": "pb",
+        "z_label": "P/B Z",
+        "short": "P/B Z",
+        "raw": "P/B Ratio",
+        "unit": "x",
+        "color": "#f59e0b",
+        "lower_is_cheaper": True,
+        "desc": "Price-to-Book multiple published by NSE Indices",
+    },
+    {
+        "key": "pbg",
+        "z_label": "P/B-to-growth (P/B ÷ book growth) Z",
+        "short": "P/B-Growth Z",
+        "raw": "P/B-to-Growth",
+        "unit": "x",
+        "color": "#06b6d4",
+        "lower_is_cheaper": True,
+        "desc": "P/B divided by YoY implied book value growth (Close/PB YoY %, min +1%)",
+    },
+    {
+        "key": "div_yield",
+        "z_label": "Dividend yield % Z",
+        "short": "Div Yield Z",
+        "raw": "Dividend Yield",
+        "unit": "%",
+        "color": "#10b981",
+        "lower_is_cheaper": False,
+        "desc": "Trailing index dividend yield % (higher Z-score = higher yield vs history)",
+    },
+    {
+        "key": "ey",
+        "z_label": "Earnings yield % (1/PE) Z",
+        "short": "EY % Z",
+        "raw": "Earnings Yield",
+        "unit": "%",
+        "color": "#3b82f6",
+        "lower_is_cheaper": False,
+        "desc": "Earnings yield 100 / P/E % (higher Z-score = cheaper valuation)",
+    },
+    {
+        "key": "bond_equity_gap",
+        "z_label": "Bond-equity gap (EY – 10Y G-Sec) Z",
+        "short": "Bond-Eq Gap Z",
+        "raw": "Bond-Equity Gap",
+        "unit": "pp",
+        "color": "#f97316",
+        "lower_is_cheaper": False,
+        "desc": "Earnings yield minus India 10Y G-Sec yield (higher Z-score = equities cheaper vs bonds)",
+    },
+]
+METRIC_BY_KEY = {m["key"]: m for m in METRIC_SPECS}
+METRIC_BY_LABEL = {m["z_label"]: m for m in METRIC_SPECS}
+
+
+@st.cache_resource
+def get_services() -> tuple[NiftyIndicesClient, IndexStorage]:
+    return NiftyIndicesClient(), IndexStorage()
+
+
+client, storage = get_services()
+
+# Pick up history files updated in the repo (daily GitHub Action) without needing a reboot
+if storage.sync_from_history():
+    st.cache_data.clear()
+
+
+def ensure_catalog(force_refresh: bool = False) -> list[dict[str, Any]]:
+    cat = storage.get_catalog()
+    if not cat or force_refresh:
+        live = client.fetch_index_catalog()
+        storage.upsert_catalog(live)
+        cat = storage.get_catalog()
+    return cat
+
+
+def sync_one_index(meta: dict[str, Any]) -> int:
+    """Fetch only data newer than what is stored (full history only for a never-fetched index)."""
+    if meta.get("backfilled") and meta.get("data_end") and date.fromisoformat(meta["data_end"]) >= date.today():
+        return 0
+    return update_index(client, storage, meta)["rows"]
+
+
+def ensure_gsec(force_refresh: bool = False) -> pd.DataFrame:
+    df = storage.get_gsec_df()
+    if df.empty or force_refresh:
+        try:
+            rows = client.fetch_india_10y_gsec()
+            storage.save_gsec_rows(rows)
+            df = storage.get_gsec_df()
+        except Exception:
+            pass
+    return df
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_universe_analytics(
+    lookback_years: float,
+    window_mode: str,
+    benchmark: str,
+    rs_metric: str,
+    gsec_override: float | None,
+    cache_nonce: int,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any], float | None]:
+    del cache_nonce
+    catalog = ensure_catalog(force_refresh=False)
+    catalog_map = {m["index_name"]: m for m in catalog}
+    gsec_df = ensure_gsec(force_refresh=False)
+    # Screener/RS only need the latest Z-scores: lookback + 1Y growth base + RS warm-up
+    since = (date.today() - timedelta(days=int((lookback_years + 3) * 365.25))).isoformat()
+    all_df = storage.get_all_daily_df(since=since)
+    summaries = compute_screener_summaries(
+        all_df,
+        lookback_years=lookback_years,
+        window_mode=window_mode,
+        gsec_df=gsec_df,
+        gsec_override=gsec_override,
+    )
+    rs_universe = compute_universe_relative_strength(
+        all_df,
+        benchmark_name=benchmark,
+        catalog_map=catalog_map,
+        val_summaries=summaries,
+        metric=rs_metric,
+    )
+    latest_gsec = (
+        gsec_override
+        if gsec_override is not None
+        else (round(float(gsec_df["yield_pct"].iloc[-1]), 2) if not gsec_df.empty else None)
+    )
+    return catalog, summaries, rs_universe, latest_gsec
+
+
+if "cache_nonce" not in st.session_state:
+    st.session_state.cache_nonce = 0
+if "selected_index" not in st.session_state:
+    st.session_state.selected_index = "NIFTY 50"
+
+# ---------------- Sidebar ----------------
+with st.sidebar:
+    st.title("📈 Nifty Terminal")
+    st.caption("by **Dr Shantanu Samanta** · Source: niftyindices.com & FRED 10Y G-Sec")
+
+    try:
+        catalog = ensure_catalog(force_refresh=False)
+    except Exception as exc:
+        st.error(f"Could not load index catalog: {exc}")
+        st.stop()
+
+    all_categories = sorted({m["category"] for m in catalog})
+    cat_filter = st.selectbox("Category", ["All"] + all_categories, index=0)
+    search_q = st.text_input("Search index", placeholder="e.g. NIFTY IT, BANK...")
+
+    filtered_catalog = [
+        m
+        for m in catalog
+        if (cat_filter == "All" or m["category"] == cat_filter)
+        and (not search_q.strip() or search_q.strip().lower() in m["index_name"].lower())
+    ]
+    index_names = [m["index_name"] for m in filtered_catalog]
+    if not index_names:
+        st.warning("No matching indices.")
+        st.stop()
+
+    if st.session_state.selected_index not in index_names:
+        default_pos = index_names.index("NIFTY 50") if "NIFTY 50" in index_names else 0
+    else:
+        default_pos = index_names.index(st.session_state.selected_index)
+
+    selected_index = st.selectbox("Active Index", index_names, index=default_pos)
+    st.session_state.selected_index = selected_index
+
+    st.divider()
+    st.subheader("Z-Score & Benchmark Settings")
+
+    lookback_mode = st.radio(
+        "Lookback Window",
+        ["Preset", "Custom"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    if lookback_mode == "Preset":
+        lookback_years = float(
+            st.select_slider(
+                "Z-Score Lookback (Years)",
+                options=[1.0, 2.0, 3.0, 5.0, 7.0],
+                value=3.0,
+            )
+        )
+    else:
+        lookback_years = float(
+            st.number_input(
+                "Custom Lookback (Years)",
+                min_value=0.5,
+                max_value=10.0,
+                value=3.0,
+                step=0.5,
+            )
+        )
+
+    window_mode_label = st.selectbox(
+        "Rolling Window Mode",
+        ["Calendar Window", "Trading Days (×252)"],
+        index=0,
+    )
+    window_mode = "calendar" if window_mode_label == "Calendar Window" else "trading_days"
+
+    selected_metric_label = st.selectbox(
+        "Z-Score Metric",
+        [m["z_label"] for m in METRIC_SPECS],
+        index=1,  # P/E Z default
+    )
+    active_metric = METRIC_BY_LABEL[selected_metric_label]
+    selected_metric_key = active_metric["key"]
+
+    benchmark = st.radio(
+        "Relative Strength Benchmark",
+        ["NIFTY 500", "NIFTY 50"],
+        index=0,
+        horizontal=True,
+    )
+
+    use_gsec_override = st.checkbox("Override 10Y G-Sec %", value=False)
+    gsec_override: float | None = None
+    if use_gsec_override:
+        gsec_override = float(
+            st.number_input("Custom 10Y G-Sec (%)", min_value=0.0, max_value=20.0, value=7.0, step=0.05)
+        )
+
+    st.divider()
+    st.subheader("Live Data Sync")
+    col_s1, col_s2 = st.columns(2)
+    with col_s1:
+        if st.button("Refresh Index", width="stretch"):
+            meta = storage.get_index_meta(selected_index)
+            if meta:
+                with st.spinner(f"Fetching {selected_index}..."):
+                    try:
+                        sync_one_index(meta)
+                        st.session_state.cache_nonce += 1
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Sync failed: {exc}")
+    with col_s2:
+        if st.button("Refresh G-Sec", width="stretch"):
+            with st.spinner("Fetching FRED 10Y G-Sec..."):
+                ensure_gsec(force_refresh=True)
+                st.session_state.cache_nonce += 1
+                st.rerun()
+
+    if st.button("Sync / Update All Indices", width="stretch", type="primary"):
+        targets = filtered_catalog if cat_filter != "All" else catalog
+        prog = st.progress(0.0, text="Starting live sync from niftyindices.com...")
+        ok_cnt = 0
+        err_cnt = 0
+        for i, meta in enumerate(targets):
+            prog.progress((i) / max(1, len(targets)), text=f"Syncing {meta['index_name']} ({i+1}/{len(targets)})")
+            try:
+                sync_one_index(meta)
+                ok_cnt += 1
+            except Exception:
+                err_cnt += 1
+        prog.progress(1.0, text=f"Done: {ok_cnt} updated, {err_cnt} failed.")
+        st.session_state.cache_nonce += 1
+        st.rerun()
+
+
+# ---------------- Load Selected Index & Universe ----------------
+meta = storage.get_index_meta(selected_index)
+if meta and (meta.get("row_count") or 0) == 0:
+    with st.spinner(f"Fetching {selected_index} from niftyindices.com..."):
+        try:
+            sync_one_index(meta)
+            st.session_state.cache_nonce += 1
+        except Exception as exc:
+            st.error(f"Failed to fetch {selected_index}: {exc}")
+
+catalog, summaries, rs_universe, latest_gsec = cached_universe_analytics(
+    lookback_years=lookback_years,
+    window_mode=window_mode,
+    benchmark=benchmark,
+    rs_metric="composite",
+    gsec_override=gsec_override,
+    cache_nonce=st.session_state.cache_nonce,
+)
+
+synced_count = sum(1 for m in catalog if (m.get("row_count") or 0) > 0)
+gsec_df = ensure_gsec(force_refresh=False)
+idx_df = storage.get_daily_df(selected_index)
+bmk_df = storage.get_daily_df(benchmark)
+
+computed = compute_series_and_summary(
+    idx_df,
+    lookback_years=lookback_years,
+    window_mode=window_mode,
+    gsec_df=gsec_df,
+    gsec_override=gsec_override,
+)
+series_list = computed["series"]
+summary = computed["summary"]
+
+rs_data = compute_relative_strength_series(
+    idx_df,
+    bmk_df,
+    benchmark_name=benchmark,
+    val_series=series_list,
+    metric=selected_metric_key,
+)
+rs_summary = rs_data["summary"]
+rs_backtest = rs_data["backtest"]
+rs_by_date = {pt["date"]: pt for pt in rs_data["series"]}
+for pt in series_list:
+    r = rs_by_date.get(pt["date"])
+    pt["rs_norm"] = r["rs_norm"] if r else None
+    pt["rs_sma50"] = r["rs_sma50"] if r else None
+    pt["rs_sma200"] = r["rs_sma200"] if r else None
+    pt["mansfield_rs"] = r["mansfield_rs"] if r else None
+
+
+# ---------------- Header & KPI Row ----------------
+st.markdown(
+    f"### {selected_index} &nbsp; "
+    f"<span style='font-size:0.85rem;color:#94a3b8;font-weight:500;'>"
+    f"{meta['category'] if meta else ''} · {synced_count}/{len(catalog)} indices synced · "
+    f"10Y G-Sec: {latest_gsec if latest_gsec is not None else '—'}%</span>",
+    unsafe_allow_html=True,
+)
+
+k1, k2, k3, k4, k5 = st.columns(5)
+with k1:
+    close_val = summary.get("latest_close")
+    d1 = summary.get("change_1d_pct")
+    st.metric(
+        "Index Close",
+        f"{close_val:,.2f}" if close_val is not None else "—",
+        f"{d1:+.2f}% (1D)" if d1 is not None else None,
+    )
+with k2:
+    val_raw = summary.get(f"latest_{selected_metric_key}")
+    val_z = summary.get(f"{selected_metric_key}_z")
+    unit_suffix = "%" if active_metric["unit"] == "%" else (" pp" if active_metric["unit"] == "pp" else "")
+    st.metric(
+        active_metric["short"],
+        f"{val_raw:.2f}{unit_suffix}" if val_raw is not None else "—",
+        f"{val_z:+.2f}σ Z" if val_z is not None else None,
+        delta_color="inverse" if active_metric["lower_is_cheaper"] else "normal",
+    )
+with k3:
+    pe_val = summary.get("latest_pe")
+    pe_z = summary.get("pe_z")
+    st.metric(
+        "P/E & Z-Score",
+        f"{pe_val:.2f}" if pe_val is not None else "—",
+        f"{pe_z:+.2f}σ Z" if pe_z is not None else None,
+        delta_color="inverse",
+    )
+with k4:
+    pb_val = summary.get("latest_pb")
+    pb_z = summary.get("pb_z")
+    st.metric(
+        "P/B & Z-Score",
+        f"{pb_val:.2f}" if pb_val is not None else "—",
+        f"{pb_z:+.2f}σ Z" if pb_z is not None else None,
+        delta_color="inverse",
+    )
+with k5:
+    a3 = rs_summary.get("alpha_3m") if rs_summary else None
+    quad = rs_summary.get("quadrant") if rs_summary else "—"
+    st.metric(
+        f"RS vs {benchmark}",
+        quad or "—",
+        f"{a3:+.1f}% 3M alpha" if a3 is not None else None,
+    )
+
+# Quick 7-Metric Strip
+strip_cols = st.columns(7)
+for col, spec in zip(strip_cols, METRIC_SPECS):
+    k = spec["key"]
+    rv = summary.get(f"latest_{k}")
+    zv = summary.get(f"{k}_z")
+    col.markdown(
+        f"<div style='background:#0f172a;border:1px solid {'#6366f1' if k == selected_metric_key else '#1e293b'};"
+        f"border-radius:10px;padding:8px 10px;'>"
+        f"<div style='font-size:11px;color:#94a3b8;'>{spec['short']}</div>"
+        f"<div style='font-size:14px;font-weight:700;color:#f8fafc;'>"
+        f"{f'{rv:.2f}' if rv is not None else '—'} "
+        f"<span style='font-size:12px;color:{spec['color']};'>"
+        f"{f'({zv:+.2f}σ)' if zv is not None else ''}</span></div></div>",
+        unsafe_allow_html=True,
+    )
+
+st.write("")
+
+# ---------------- Main Tabs ----------------
+tab_charts, tab_rs, tab_screener, tab_matrix = st.tabs(
+    [
+        "📊 Price / Candlestick & Z-Score Charts",
+        "🧭 Relative Strength & Trading Insights",
+        "📋 All Indices Screener (7 Metrics)",
+        "🎯 Valuation Matrix",
+    ]
+)
+
+# ==================== TAB 1: CHARTS ====================
+with tab_charts:
+    if not series_list:
+        st.info("No historical series available for this index.")
+    else:
+        c1, c2, c3, c4, c5 = st.columns([1.3, 1.3, 1.1, 1.1, 1.2])
+        with c1:
+            price_style = st.radio("Price Type", ["Candlestick", "Line / Area"], horizontal=True)
+        with c2:
+            span = st.radio("Chart Span", ["1Y", "3Y", "5Y", "MAX"], index=1, horizontal=True)
+        with c3:
+            overlay_pe = st.checkbox("+ Overlay P/E Z", value=False, disabled=(selected_metric_key == "pe"))
+        with c4:
+            overlay_pb = st.checkbox("+ Overlay P/B Z", value=False, disabled=(selected_metric_key == "pb"))
+        with c5:
+            show_raw = st.checkbox("Show Raw vs Mean", value=True)
+            show_rs_panel = st.checkbox(f"Show RS vs {benchmark}", value=True)
+
+        df_plot = pd.DataFrame(series_list)
+        df_plot["dt"] = pd.to_datetime(df_plot["date"])
+        if span != "MAX":
+            days_map = {"1Y": 365, "3Y": 365 * 3, "5Y": 365 * 5}
+            cutoff = df_plot["dt"].max() - pd.Timedelta(days=days_map[span])
+            df_plot = df_plot[df_plot["dt"] >= cutoff].copy()
+
+        # Rebase RS lines to 100 at start of visible span
+        valid_rs = df_plot["rs_norm"].dropna()
+        if not valid_rs.empty and valid_rs.iloc[0] > 0:
+            scale = 100.0 / float(valid_rs.iloc[0])
+            for rc in ("rs_norm", "rs_sma50", "rs_sma200"):
+                df_plot[rc] = df_plot[rc] * scale
+
+        panel_titles = [
+            f"{selected_index} — {'OHLC Candlestick' if price_style == 'Candlestick' else 'Close Price'}",
+            f"{active_metric['z_label']} ({lookback_years}Y Lookback)",
+        ]
+        row_heights = [0.36, 0.28]
+        if show_raw:
+            panel_titles.append(f"{active_metric['raw']} vs {lookback_years}Y Rolling Mean")
+            row_heights.append(0.18)
+        if show_rs_panel:
+            panel_titles.append(f"Relative Strength vs {benchmark} (Rebased = 100)")
+            row_heights.append(0.18)
+
+        n_rows = len(panel_titles)
+        fig = make_subplots(
+            rows=n_rows,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.045,
+            row_heights=row_heights,
+            subplot_titles=panel_titles,
+        )
+
+        # Row 1: Price / Candlestick
+        if price_style == "Candlestick":
+            fig.add_trace(
+                go.Candlestick(
+                    x=df_plot["date"],
+                    open=df_plot["open"],
+                    high=df_plot["high"],
+                    low=df_plot["low"],
+                    close=df_plot["close"],
+                    name="OHLC",
+                    increasing_line_color="#10b981",
+                    decreasing_line_color="#f43f5e",
+                    increasing_fillcolor="#10b981",
+                    decreasing_fillcolor="#f43f5e",
+                ),
+                row=1,
+                col=1,
+            )
+        else:
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["close"],
+                    mode="lines",
+                    name="Close",
+                    line=dict(color="#38bdf8", width=2),
+                    fill="tozeroy",
+                    fillcolor="rgba(56, 189, 248, 0.12)",
+                ),
+                row=1,
+                col=1,
+            )
+
+        # Row 2: Active Z-Score
+        z_col = f"{selected_metric_key}_z"
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot["date"],
+                y=df_plot[z_col],
+                mode="lines",
+                name=active_metric["z_label"],
+                line=dict(color=active_metric["color"], width=2.2),
+            ),
+            row=2,
+            col=1,
+        )
+        if overlay_pe and selected_metric_key != "pe":
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["pe_z"],
+                    mode="lines",
+                    name="P/E Z",
+                    line=dict(color="#a78bfa", width=1.4, dash="dot"),
+                ),
+                row=2,
+                col=1,
+            )
+        if overlay_pb and selected_metric_key != "pb":
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["pb_z"],
+                    mode="lines",
+                    name="P/B Z",
+                    line=dict(color="#f59e0b", width=1.4, dash="dot"),
+                ),
+                row=2,
+                col=1,
+            )
+
+        # Valuation bands on Row 2
+        cheap_y0, cheap_y1 = (-3.5, -1.0) if active_metric["lower_is_cheaper"] else (1.0, 3.5)
+        exp_y0, exp_y1 = (1.0, 3.5) if active_metric["lower_is_cheaper"] else (-3.5, -1.0)
+        fig.add_hrect(y0=cheap_y0, y1=cheap_y1, fillcolor="#10b981", opacity=0.08, line_width=0, row=2, col=1)
+        fig.add_hrect(y0=exp_y0, y1=exp_y1, fillcolor="#f43f5e", opacity=0.08, line_width=0, row=2, col=1)
+        for lvl, dash_style in [(2, "dash"), (1, "dot"), (0, "solid"), (-1, "dot"), (-2, "dash")]:
+            fig.add_hline(y=lvl, line_dash=dash_style, line_color="#64748b", opacity=0.5, row=2, col=1)
+
+        next_row = 3
+        if show_raw:
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot[selected_metric_key],
+                    mode="lines",
+                    name=active_metric["raw"],
+                    line=dict(color=active_metric["color"], width=1.8),
+                ),
+                row=next_row,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot[f"{selected_metric_key}_mean"],
+                    mode="lines",
+                    name=f"{lookback_years}Y Mean",
+                    line=dict(color="#94a3b8", width=1.3, dash="dash"),
+                ),
+                row=next_row,
+                col=1,
+            )
+            next_row += 1
+
+        if show_rs_panel:
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["rs_norm"],
+                    mode="lines",
+                    name=f"RS vs {benchmark}",
+                    line=dict(color="#22d3ee", width=2),
+                ),
+                row=next_row,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["rs_sma50"],
+                    mode="lines",
+                    name="RS 50-DMA",
+                    line=dict(color="#10b981", width=1.2, dash="dash"),
+                ),
+                row=next_row,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["date"],
+                    y=df_plot["rs_sma200"],
+                    mode="lines",
+                    name="RS 200-DMA",
+                    line=dict(color="#f59e0b", width=1.2, dash="dot"),
+                ),
+                row=next_row,
+                col=1,
+            )
+            fig.add_hline(y=100, line_dash="dot", line_color="#475569", row=next_row, col=1)
+
+        fig.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#060911",
+            plot_bgcolor="#0b1120",
+            height=290 * n_rows,
+            margin=dict(l=12, r=12, t=38, b=16),
+            hovermode="x unified",
+            xaxis_rangeslider_visible=False,
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+        )
+        fig.update_xaxes(showgrid=True, gridcolor="#1e293b", rangeslider_visible=False)
+        fig.update_yaxes(showgrid=True, gridcolor="#1e293b")
+        st.plotly_chart(fig, width="stretch")
+
+        if rs_backtest:
+            st.markdown(f"**Historical Regime Validation for {selected_index} (Forward Excess Return vs {benchmark})**")
+            bt_df = pd.DataFrame(rs_backtest)
+            bt_df.columns = ["Regime", "Weekly Samples", "3M Avg Alpha %", "3M Win Rate %", "6M Avg Alpha %", "6M Win Rate %"]
+            st.dataframe(bt_df, width="stretch", hide_index=True)
+
+# ==================== TAB 2: RELATIVE STRENGTH & INSIGHTS ====================
+with tab_rs:
+    rs_col1, rs_col2 = st.columns([1.4, 1.4])
+    with rs_col1:
+        rs_cat = st.selectbox(
+            "Rotation Universe",
+            ["Sectoral Indices", "All"] + [c for c in all_categories if c != "Sectoral Indices"],
+            index=0,
+        )
+    with rs_col2:
+        rs_signal_choice = st.selectbox(
+            "Signal Valuation Basis",
+            ["Composite (P/E & P/B Z)"] + [m["z_label"] for m in METRIC_SPECS],
+            index=0,
+        )
+    rs_metric_key = "composite" if rs_signal_choice.startswith("Composite") else METRIC_BY_LABEL[rs_signal_choice]["key"]
+    if rs_metric_key != "composite":
+        _, _, rs_universe, _ = cached_universe_analytics(
+            lookback_years=lookback_years,
+            window_mode=window_mode,
+            benchmark=benchmark,
+            rs_metric=rs_metric_key,
+            gsec_override=gsec_override,
+            cache_nonce=st.session_state.cache_nonce,
+        )
+
+    sec_sum = rs_universe.get("sectoral_summary") or {}
+    if sec_sum:
+        st.markdown(f"#### Today's Sectoral Strength Summary (vs {benchmark})")
+        st.info(sec_sum.get("headline", ""))
+        b = sec_sum.get("breadth") or {}
+        if b:
+            b1, b2, b3, b4, b5, b6 = st.columns(6)
+            b1.metric("1M Outperformers", f"{b.get('outperforming_1m')}/{b.get('total_sectors')}", f"{b.get('pct_outperforming_1m')}%")
+            b2.metric("Above RS 50-DMA", f"{b.get('above_50dma')}/{b.get('total_sectors')}", f"{b.get('pct_above_50dma')}%")
+            b3.metric("Leading", b.get("leading_count", 0))
+            b4.metric("Improving", b.get("improving_count", 0))
+            b5.metric("Weakening", b.get("weakening_count", 0))
+            b6.metric("Lagging", b.get("lagging_count", 0))
+
+        for line in (sec_sum.get("paragraphs") or [])[1:]:
+            st.markdown(f"- {line}")
+
+    rs_items = [
+        it
+        for it in (rs_universe.get("items") or [])
+        if rs_cat == "All" or it["category"] == rs_cat
+    ]
+
+    # 4 Actionable Signal Buckets
+    st.markdown("#### Actionable Trading Signal Buckets")
+    s1, s2, s3, s4 = st.columns(4)
+    bucket_defs = [
+        (s1, "Value Inflection", "Cheap + RS Turning Up", "#10b981", ["Value Inflection"]),
+        (s2, "Momentum Leaders", "Fair Val + Strong RS", "#38bdf8", ["Momentum Leader", "Momentum Emerging"]),
+        (s3, "Extended / Exhaustion", "Expensive Valuation", "#f43f5e", ["Exhaustion / Trim", "Extended Leader"]),
+        (s4, "Value Traps", "Cheap + Lagging RS", "#f59e0b", ["Value Trap"]),
+    ]
+    for col, title, sub, clr, sig_names in bucket_defs:
+        matches = [it for it in rs_items if it["signal"] in sig_names]
+        with col:
+            st.markdown(
+                f"<div class='signal-card' style='border-color:{clr}55;'>"
+                f"<div style='font-weight:700;color:{clr};'>{title} ({len(matches)})</div>"
+                f"<div style='font-size:11px;color:#94a3b8;margin-bottom:6px;'>{sub}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            if not matches:
+                st.caption("None in current filter.")
+            else:
+                for it in matches[:8]:
+                    a1 = it.get("alpha_1m")
+                    vz = it.get("val_z")
+                    lbl = f"{it['index_name']} ({f'{a1:+.1f}% 1M' if a1 is not None else '—'}, {f'{vz:+.1f}σ' if vz is not None else '—'})"
+                    if st.button(lbl, key=f"sig_{title}_{it['index_name']}", width="stretch"):
+                        st.session_state.selected_index = it["index_name"]
+                        st.rerun()
+
+    # RRG Quadrant Chart
+    rrg_df = pd.DataFrame([it for it in rs_items if it.get("rs_ratio") is not None and it.get("rs_momentum") is not None])
+    if not rrg_df.empty:
+        q_colors = {"Leading": "#10b981", "Improving": "#38bdf8", "Weakening": "#f59e0b", "Lagging": "#f43f5e"}
+        rrg_fig = go.Figure()
+        rrg_fig.add_shape(type="rect", x0=100, x1=135, y0=100, y1=135, fillcolor="#10b981", opacity=0.07, line_width=0)
+        rrg_fig.add_shape(type="rect", x0=65, x1=100, y0=100, y1=135, fillcolor="#38bdf8", opacity=0.06, line_width=0)
+        rrg_fig.add_shape(type="rect", x0=100, x1=135, y0=65, y1=100, fillcolor="#f59e0b", opacity=0.06, line_width=0)
+        rrg_fig.add_shape(type="rect", x0=65, x1=100, y0=65, y1=100, fillcolor="#f43f5e", opacity=0.07, line_width=0)
+        rrg_fig.add_vline(x=100, line_color="#64748b", line_width=1.2)
+        rrg_fig.add_hline(y=100, line_color="#64748b", line_width=1.2)
+
+        for q_name, clr in q_colors.items():
+            sub = rrg_df[rrg_df["quadrant"] == q_name]
+            if sub.empty:
+                continue
+            rrg_fig.add_trace(
+                go.Scatter(
+                    x=sub["rs_ratio"],
+                    y=sub["rs_momentum"],
+                    mode="markers+text",
+                    name=q_name,
+                    text=sub["index_name"].str.replace("NIFTY ", "", regex=False),
+                    textposition="top center",
+                    textfont=dict(size=9),
+                    marker=dict(size=10, color=clr, line=dict(width=1, color="#0f172a")),
+                    customdata=sub[["index_name", "alpha_1m", "alpha_3m", "val_z", "signal"]],
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>"
+                        "RS-Ratio: %{x:.1f} | RS-Mom: %{y:.1f}<br>"
+                        "1M Alpha: %{customdata[1]:+.1f}% | 3M Alpha: %{customdata[2]:+.1f}%<br>"
+                        "Val Z: %{customdata[3]:+.2f}σ | Signal: %{customdata[4]}<extra></extra>"
+                    ),
+                )
+            )
+
+        rrg_fig.update_layout(
+            title=f"Relative Rotation Graph (RRG) vs {benchmark} — {rs_cat}",
+            template="plotly_dark",
+            paper_bgcolor="#060911",
+            plot_bgcolor="#0b1120",
+            height=520,
+            xaxis=dict(title=f"RS-Ratio vs {benchmark} (100 = Neutral)", range=[70, 130], gridcolor="#1e293b"),
+            yaxis=dict(title="RS-Momentum (100 = Neutral)", range=[70, 130], gridcolor="#1e293b"),
+        )
+        st.plotly_chart(rrg_fig, width="stretch")
+
+    # RS Leaderboard Table
+    if rs_items:
+        lb_df = pd.DataFrame(rs_items)[
+            [
+                "index_name",
+                "category",
+                "alpha_1w",
+                "alpha_1m",
+                "alpha_3m",
+                "alpha_6m",
+                "alpha_1y",
+                "mansfield_rs",
+                "quadrant",
+                "val_z",
+                "beta_1y",
+                "is_52w_rs_high",
+                "signal",
+                "signal_reason",
+            ]
+        ].sort_values(by="alpha_3m", ascending=False, na_position="last")
+        lb_df.columns = [
+            "Index",
+            "Category",
+            "1W Alpha %",
+            "1M Alpha %",
+            "3M Alpha %",
+            "6M Alpha %",
+            "1Y Alpha %",
+            "Mansfield RS %",
+            "RRG Quadrant",
+            "Val Z",
+            "1Y Beta",
+            "52W RS High",
+            "Signal",
+            "Reason",
+        ]
+        st.dataframe(lb_df, width="stretch", hide_index=True)
+        st.download_button(
+            "Download RS Leaderboard CSV",
+            lb_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"nifty_rs_{benchmark.replace(' ', '_').lower()}.csv",
+            mime="text/csv",
+        )
+
+# ==================== TAB 3: SCREENER ====================
+with tab_screener:
+    sc_cat = st.selectbox("Screener Category", ["All"] + all_categories, index=0, key="sc_cat")
+    sc_q = st.text_input("Filter Screener", placeholder="Search index name...", key="sc_q")
+
+    scr_rows = []
+    for m in catalog:
+        name = m["index_name"]
+        if sc_cat != "All" and m["category"] != sc_cat:
+            continue
+        if sc_q.strip() and sc_q.strip().lower() not in name.lower():
+            continue
+        s = summaries.get(name) or {}
+        scr_rows.append(
+            {
+                "Index": name,
+                "Category": m["category"].replace(" Indices", ""),
+                "Close": s.get("latest_close"),
+                "1Y Ret %": s.get("return_1y_pct"),
+                "PEG": s.get("latest_peg"),
+                "PEG Z": s.get("peg_z"),
+                "P/E": s.get("latest_pe"),
+                "P/E Z": s.get("pe_z"),
+                "P/B": s.get("latest_pb"),
+                "P/B Z": s.get("pb_z"),
+                "P/B-G": s.get("latest_pbg"),
+                "P/B-G Z": s.get("pbg_z"),
+                "Div Yld %": s.get("latest_div_yield"),
+                "Div Yld Z": s.get("div_yield_z"),
+                "EY %": s.get("latest_ey"),
+                "EY Z": s.get("ey_z"),
+                "Bond-Eq Gap": s.get("latest_bond_equity_gap"),
+                "Bond-Eq Gap Z": s.get("bond_equity_gap_z"),
+                "Regime": s.get("regime"),
+            }
+        )
+
+    scr_df = pd.DataFrame(scr_rows)
+    st.dataframe(scr_df, width="stretch", hide_index=True, height=560)
+    if not scr_df.empty:
+        st.download_button(
+            "Download Full Valuation Screener CSV",
+            scr_df.to_csv(index=False).encode("utf-8"),
+            file_name="nifty_valuation_screener.csv",
+            mime="text/csv",
+        )
+
+# ==================== TAB 4: VALUATION MATRIX ====================
+with tab_matrix:
+    mx1, mx2 = st.columns(2)
+    with mx1:
+        x_lbl = st.selectbox("X-Axis Metric", [m["z_label"] for m in METRIC_SPECS], index=1)
+    with mx2:
+        y_lbl = st.selectbox("Y-Axis Metric", [m["z_label"] for m in METRIC_SPECS], index=2)
+
+    x_spec = METRIC_BY_LABEL[x_lbl]
+    y_spec = METRIC_BY_LABEL[y_lbl]
+
+    mx_rows = []
+    for m in catalog:
+        s = summaries.get(m["index_name"])
+        if not s:
+            continue
+        xz = s.get(f"{x_spec['key']}_z")
+        yz = s.get(f"{y_spec['key']}_z")
+        if xz is None or yz is None:
+            continue
+        mx_rows.append(
+            {
+                "index_name": m["index_name"],
+                "category": m["category"],
+                "x_z": xz,
+                "y_z": yz,
+                "x_raw": s.get(f"latest_{x_spec['key']}"),
+                "y_raw": s.get(f"latest_{y_spec['key']}"),
+                "regime": s.get("regime", "Fair Value"),
+            }
+        )
+
+    mx_df = pd.DataFrame(mx_rows)
+    if not mx_df.empty:
+        # Colour by "expensiveness": flip yield-type metrics (higher = cheaper) so red always = expensive
+        x_sign = 1.0 if x_spec["lower_is_cheaper"] else -1.0
+        y_sign = 1.0 if y_spec["lower_is_cheaper"] else -1.0
+        mx_df["rich_z"] = x_sign * mx_df["x_z"] + y_sign * mx_df["y_z"]
+    if mx_df.empty:
+        st.info("No indices have both selected metrics available.")
+    else:
+        mx_fig = go.Figure()
+        mx_fig.add_vline(x=0, line_color="#475569")
+        mx_fig.add_hline(y=0, line_color="#475569")
+        mx_fig.add_trace(
+            go.Scatter(
+                x=mx_df["x_z"],
+                y=mx_df["y_z"],
+                mode="markers+text",
+                text=mx_df["index_name"].str.replace("NIFTY ", "", regex=False),
+                textposition="top center",
+                textfont=dict(size=8),
+                marker=dict(
+                    size=9,
+                    color=mx_df["rich_z"],
+                    colorscale="RdYlGn_r",
+                    showscale=True,
+                    colorbar=dict(title="Rich ↑ / Cheap ↓"),
+                ),
+                customdata=mx_df[["index_name", "category", "x_raw", "y_raw", "regime"]],
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b> (%{customdata[1]})<br>"
+                    f"{x_spec['short']}: %{{x:+.2f}}σ (Raw: %{{customdata[2]:.2f}})<br>"
+                    f"{y_spec['short']}: %{{y:+.2f}}σ (Raw: %{{customdata[3]:.2f}})<br>"
+                    "Regime: %{customdata[4]}<extra></extra>"
+                ),
+            )
+        )
+        mx_fig.update_layout(
+            title=f"Valuation Matrix — {x_spec['short']} vs {y_spec['short']} ({lookback_years}Y)",
+            template="plotly_dark",
+            paper_bgcolor="#060911",
+            plot_bgcolor="#0b1120",
+            height=560,
+            xaxis=dict(title=x_spec["z_label"], gridcolor="#1e293b"),
+            yaxis=dict(title=y_spec["z_label"], gridcolor="#1e293b"),
+        )
+        st.plotly_chart(mx_fig, width="stretch")
+
+# ---------------- Footer ----------------
+st.markdown("---")
+st.caption(
+    "Data: NSE Indices Ltd (niftyindices.com) and FRED India 10Y G-Sec (INDIRLTLT01STM). "
+    + AUTHOR_LINE
+)
