@@ -139,6 +139,45 @@ METRIC_BY_KEY = {m["key"]: m for m in METRIC_SPECS}
 METRIC_BY_LABEL = {m["z_label"]: m for m in METRIC_SPECS}
 
 
+ZONE_COLOURS = {  # signed zone (negative = cheap) -> colour
+    -2: "#16a34a",  # deep value
+    -1: "#4ade80",  # cheap
+    0: "#94a3b8",   # fair
+    1: "#fb923c",   # expensive
+    2: "#ef4444",   # very expensive
+}
+
+
+def zone_coloured_z(x, z, lower_is_cheaper: bool = True, width: float = 2.2) -> list[go.Scatter]:
+    """Split a Z-score line into segments coloured by cheap/expensive zone (hover-silent).
+
+    For yield-type metrics (higher = cheaper) the zones are mirrored so green always means cheap."""
+    zs = pd.Series(pd.to_numeric(pd.Series(z), errors="coerce").to_numpy(dtype=float))
+    signed = zs if lower_is_cheaper else -zs
+    zone = pd.cut(signed, [-np.inf, -2, -1, 1, 2, np.inf], labels=[-2, -1, 0, 1, 2], right=False)
+    zone = zone.astype("float")
+    prev = zone.shift(1)
+    xs = list(x)
+    out = []
+    for k, col in ZONE_COLOURS.items():
+        # draw point i in colour k if it is in zone k, or if the previous point was (joins segments)
+        m = (zone == k) | ((prev == k) & zs.notna())
+        if not m.any():
+            continue
+        out.append(go.Scatter(x=xs, y=zs.where(m).to_numpy(), mode="lines", hoverinfo="skip",
+                              showlegend=False, connectgaps=False, line=dict(color=col, width=width)))
+    return out
+
+
+def zone_legend_html(lower_is_cheaper: bool = True) -> str:
+    labs = [(-2, "Deep value"), (-1, "Cheap"), (0, "Fair"), (1, "Expensive"), (2, "Very expensive")]
+    rng = {-2: "≤ −2σ", -1: "−2 to −1σ", 0: "−1 to +1σ", 1: "+1 to +2σ", 2: "≥ +2σ"} if lower_is_cheaper else \
+          {-2: "≥ +2σ", -1: "+1 to +2σ", 0: "−1 to +1σ", 1: "−2 to −1σ", 2: "≤ −2σ"}
+    return " ".join(
+        f"<span style='background:{ZONE_COLOURS[k]};color:#0b1120;padding:2px 8px;border-radius:6px;"
+        f"margin-right:6px;font-size:12px;font-weight:600'>{lab} {rng[k]}</span>" for k, lab in labs)
+
+
 def link_crosshair(fig: go.Figure, n_rows: int) -> go.Figure:
     """Put every stacked panel on ONE shared x-axis so a single vertical crosshair runs through
     all panels and one hover box lists every series' value for the hovered date."""
@@ -168,7 +207,7 @@ def link_crosshair(fig: go.Figure, n_rows: int) -> go.Figure:
         if tr.get("type") == "candlestick":
             tr["hoverinfo"] = "skip"
             continue
-        if tr.get("type", "scatter") == "scatter" and not tr.get("hovertemplate"):
+        if tr.get("type", "scatter") == "scatter" and not tr.get("hovertemplate") and tr.get("hoverinfo") != "skip":
             tr["hovertemplate"] = "%{y:,.2f}"
     d["data"] = extra + list(d["data"])  # OHLC first in the hover box
     for shp in lay.get("shapes", []) or []:
@@ -644,11 +683,14 @@ with tab_charts:
                 y=df_plot[z_col],
                 mode="lines",
                 name=active_metric["z_label"],
-                line=dict(color=active_metric["color"], width=2.2),
+                line=dict(color=active_metric["color"], width=0.6),
+                hovertemplate="%{y:+.2f}σ",
             ),
             row=2,
             col=1,
         )
+        for seg in zone_coloured_z(df_plot["date"], df_plot[z_col], active_metric["lower_is_cheaper"]):
+            fig.add_trace(seg, row=2, col=1)
         if overlay_pe and selected_metric_key != "pe":
             fig.add_trace(
                 go.Scatter(
@@ -758,6 +800,8 @@ with tab_charts:
         fig.update_yaxes(showgrid=True, gridcolor="#1e293b")
         fig = link_crosshair(fig, n_rows)
         st.plotly_chart(fig, width="stretch")
+        st.markdown(f"<div style='margin-top:-6px'>{active_metric['short']} colours: "
+                    f"{zone_legend_html(active_metric['lower_is_cheaper'])}</div>", unsafe_allow_html=True)
 
         if rs_backtest:
             st.markdown(f"**Historical Regime Validation for {selected_index} (Forward Excess Return vs {benchmark})**")
@@ -839,7 +883,9 @@ with tab_peg:
         fa.add_trace(go.Scatter(x=pd_.index, y=pd_["peg_mu"], name="PEG mean",
                                 line=dict(color="#94a3b8", width=1, dash="dash"), hovertemplate="%{y:.2f}"), 2, 1)
         fa.add_trace(go.Scatter(x=pd_.index, y=zz.clip(-4.5, 4.5), name="PEG Z",
-                                line=dict(color="#a78bfa", width=1.8), hovertemplate="%{y:+.2f}σ"), 3, 1)
+                                line=dict(color="#a78bfa", width=0.6), hovertemplate="%{y:+.2f}σ"), 3, 1)
+        for seg in zone_coloured_z(pd_.index, zz.clip(-4.5, 4.5), True, width=2.0):
+            fa.add_trace(seg, 3, 1)
         fa.add_trace(go.Scatter(x=pd_.index, y=pd_["pe_z"].clip(-4.5, 4.5), name="P/E Z (compare)",
                                 line=dict(color="#f59e0b", width=1, dash="dot"), visible="legendonly",
                                 hovertemplate="%{y:+.2f}σ"), 3, 1)
