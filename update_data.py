@@ -1,8 +1,8 @@
 """
 Update the permanent NiftyIndices history stored in data/history/.
 
-    python valuation_terminal/update_data.py              # fetch only new data (daily use)
-    python valuation_terminal/update_data.py --full       # re-fetch full history for every index
+    python update_data.py              # fetch only new data (daily use)
+    python update_data.py --full       # re-fetch full history for every index
 
 Indices never fetched before get their full history automatically (one time only).
 Only month files that actually changed are rewritten, so git commits stay small.

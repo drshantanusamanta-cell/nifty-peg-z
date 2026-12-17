@@ -1,2 +1,12 @@
+# Local working database (rebuilt automatically from data/history/)
+data/nifty_indices.db
+data/nifty_indices.db-shm
+data/nifty_indices.db-wal
+data/*.tmp
+data/history/**/*.tmp
+
 __pycache__/
-.env
+*.py[cod]
+.venv/
+venv/
+.DS_Store

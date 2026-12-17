@@ -1,7 +1,6 @@
-streamlit>=1.35.0
-pandas>=2.0
-numpy>=1.24
-plotly>=5.20
-requests>=2.31
-matplotlib>=3.8
-reportlab>=4.0
+streamlit>=1.50.0
+plotly>=5.22.0
+pandas>=2.2.0
+numpy>=1.26.0
+requests>=2.31.0
+curl_cffi>=0.7.0
