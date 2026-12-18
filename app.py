@@ -25,6 +25,7 @@ from core.rs_analytics import (
     compute_relative_strength_series,
     compute_universe_relative_strength,
 )
+from core.owner import owner_gate
 from core.storage import IndexStorage
 from core.updater import update_index
 from core.peg_cagr import ZONES, build_peg, entry_backtest, zone_of
@@ -414,41 +415,44 @@ with st.sidebar:
         )
 
     st.divider()
-    st.subheader("Live Data Sync")
-    col_s1, col_s2 = st.columns(2)
-    with col_s1:
-        if st.button("Refresh Index", width="stretch"):
-            meta = storage.get_index_meta(selected_index)
-            if meta:
-                with st.spinner(f"Fetching {selected_index}..."):
-                    try:
-                        sync_one_index(meta)
+    with st.expander("🔒 Owner tools — data sync", expanded=bool(st.session_state.get("owner_ok"))):
+        if owner_gate():
+            st.caption("Fetch days newer than the stored history from niftyindices.com. The nightly job "
+                       "does this automatically; on the cloud an in-app sync lasts until the app restarts.")
+            col_s1, col_s2 = st.columns(2)
+            with col_s1:
+                if st.button("Refresh Index", width="stretch"):
+                    meta = storage.get_index_meta(selected_index)
+                    if meta:
+                        with st.spinner(f"Fetching {selected_index}..."):
+                            try:
+                                sync_one_index(meta)
+                                st.session_state.cache_nonce += 1
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Sync failed: {exc}")
+            with col_s2:
+                if st.button("Refresh G-Sec", width="stretch"):
+                    with st.spinner("Fetching FRED 10Y G-Sec..."):
+                        ensure_gsec(force_refresh=True)
                         st.session_state.cache_nonce += 1
                         st.rerun()
-                    except Exception as exc:
-                        st.error(f"Sync failed: {exc}")
-    with col_s2:
-        if st.button("Refresh G-Sec", width="stretch"):
-            with st.spinner("Fetching FRED 10Y G-Sec..."):
-                ensure_gsec(force_refresh=True)
+
+            if st.button("Sync / Update All Indices", width="stretch", type="primary"):
+                targets = filtered_catalog if cat_filter != "All" else catalog
+                prog = st.progress(0.0, text="Starting live sync from niftyindices.com...")
+                ok_cnt = 0
+                err_cnt = 0
+                for i, meta in enumerate(targets):
+                    prog.progress((i) / max(1, len(targets)), text=f"Syncing {meta['index_name']} ({i+1}/{len(targets)})")
+                    try:
+                        sync_one_index(meta)
+                        ok_cnt += 1
+                    except Exception:
+                        err_cnt += 1
+                prog.progress(1.0, text=f"Done: {ok_cnt} updated, {err_cnt} failed.")
                 st.session_state.cache_nonce += 1
                 st.rerun()
-
-    if st.button("Sync / Update All Indices", width="stretch", type="primary"):
-        targets = filtered_catalog if cat_filter != "All" else catalog
-        prog = st.progress(0.0, text="Starting live sync from niftyindices.com...")
-        ok_cnt = 0
-        err_cnt = 0
-        for i, meta in enumerate(targets):
-            prog.progress((i) / max(1, len(targets)), text=f"Syncing {meta['index_name']} ({i+1}/{len(targets)})")
-            try:
-                sync_one_index(meta)
-                ok_cnt += 1
-            except Exception:
-                err_cnt += 1
-        prog.progress(1.0, text=f"Done: {ok_cnt} updated, {err_cnt} failed.")
-        st.session_state.cache_nonce += 1
-        st.rerun()
 
 
 # ---------------- Load Selected Index & Universe ----------------

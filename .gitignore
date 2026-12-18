@@ -13,3 +13,6 @@ venv/
 
 # Precomputed nightly outputs (published to the 'cache' branch, not main)
 data/cache/
+
+# Local Streamlit secrets (owner password) — never commit
+.streamlit/secrets.toml

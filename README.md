@@ -39,6 +39,13 @@ python update_data.py --full   # re-download everything
 
 **Precomputed nightly outputs** (default scores, today's metric snapshot) are not committed to `main`, since they change completely every night. The Action force-pushes them to the repo's **`cache` branch** (one commit, no history), and the app downloads them from there.
 
+## Owner tools (password protected)
+The data sync / reload buttons sit in a locked **🔒 Owner tools** section of the sidebar. To enable it, open the app on share.streamlit.io → **Settings → Secrets** and add:
+```toml
+OWNER_PASSWORD = "choose-a-strong-password"
+```
+Without this secret the owner tools stay locked for everyone. The password is never stored in the code or the repo (`.streamlit/secrets.toml` is git-ignored for local use). Five wrong attempts lock the form for a minute.
+
 ## Run locally
 ```bash
 pip install -r requirements.txt
