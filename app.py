@@ -1303,14 +1303,8 @@ with tab_rs:
                      f"({rs_cat}, vs {benchmark})", expanded=False):
         st.caption("Click a column header to sort. Order shown: strongest candidates first "
                    "(Value Inflection / Value Traps: cheapest; Momentum: highest 3M alpha; Extended: most expensive).")
-        btabs = st.tabs([f"{t} ({len(bucket_members[t])})" for _, t, _, _, _ in bucket_defs])
-        for (_, title, _, _, _), bt_tab in zip(bucket_defs, btabs):
-            with bt_tab:
-                rows = bucket_members[title]
-                if not rows:
-                    st.caption("None in current filter.")
-                    continue
-                full = pd.DataFrame([{
+        def _bucket_frame(rows):
+            return pd.DataFrame([{
                     "Name": it["index_name"],
                     "Company": (catalog_map.get(it["index_name"]) or {}).get("name", "") if "catalog_map" in globals() else "",
                     "Category": it.get("category"),
@@ -1322,7 +1316,28 @@ with tab_rs:
                     "RRG Quadrant": it.get("quadrant"),
                     "RS > 50-DMA": it.get("rs_above_50dma"),
                     "Reason": it.get("signal_reason"),
-                } for it in rows])
+            } for it in rows])
+
+        _all = [ _bucket_frame(bucket_members[t]).assign(Bucket=t)
+                 for _, t, _, _, _ in bucket_defs if bucket_members[t] ]
+        if _all:
+            combined = pd.concat(_all, ignore_index=True)
+            combined = combined[["Bucket"] + [c for c in combined.columns if c != "Bucket"]]
+            if "Company" in combined and not combined["Company"].astype(bool).any():
+                combined = combined.drop(columns=["Company"])
+            st.download_button(f"⬇️ Download all 4 buckets in one CSV ({len(combined)} rows)",
+                               combined.to_csv(index=False).encode("utf-8"),
+                               file_name=f"all_buckets_{benchmark.replace(' ', '_').lower()}.csv",
+                               mime="text/csv", key="dl_all_buckets", type="primary",
+                               help="One file with a 'Bucket' column: filter by bucket, sector, quadrant or any column in Excel / Sheets.")
+        btabs = st.tabs([f"{t} ({len(bucket_members[t])})" for _, t, _, _, _ in bucket_defs])
+        for (_, title, _, _, _), bt_tab in zip(bucket_defs, btabs):
+            with bt_tab:
+                rows = bucket_members[title]
+                if not rows:
+                    st.caption("None in current filter.")
+                    continue
+                full = _bucket_frame(rows)
                 if not full["Company"].astype(bool).any():
                     full = full.drop(columns=["Company"])
                 st.dataframe(full, width="stretch", hide_index=True, height=min(600, 38 + 35 * len(full)),
