@@ -1,4 +1,4 @@
-# Nifty Indices — Valuation, Z-Score & Relative Strength Terminal (Streamlit)
+# Index (Market Cap & Sector Wise) Valuation and Relative Strength Dashboard (Streamlit)
 
 **by Dr Shantanu Samanta**
 
